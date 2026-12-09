@@ -1,7 +1,9 @@
 //! 从最终表达式提取形状和调用候选名；这些只是阅读提示，不作为类型或改写证明。
 
 use crate::ast::naming::{NameSource, support::normalize_identifier};
-use crate::ast::{AstBinaryOpKind, AstExpr, AstLValue, AstNameRef, AstTableField, AstUnaryOpKind};
+use crate::ast::{
+    AstBinaryOpKind, AstCallExpr, AstExpr, AstLValue, AstNameRef, AstTableField, AstUnaryOpKind,
+};
 
 /// 仅真正开放的尾调用/vararg 可以为后续多个 binding 提供初始化提示。
 pub(super) fn initializer_for_slot(values: &[AstExpr], index: usize) -> Option<&AstExpr> {
@@ -36,7 +38,7 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
                 .then(|| ("ok".to_owned(), NameSource::BoolShape));
         }
         AstExpr::FieldAccess(access) => {
-            (normalize_identifier(&access.field)?, NameSource::FieldName)
+            (lowercase_leading_word(&normalize_identifier(&access.field)?), NameSource::FieldName)
         }
         AstExpr::IndexAccess(access) => {
             let name = if let AstExpr::String(key) = &access.index {
@@ -70,12 +72,20 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
             {
                 return Some((name, NameSource::ModulePath));
             }
+            if let Some(name) = setmetatable_instance_name(call) {
+                return Some((name, NameSource::CallResult));
+            }
+            if let Some(name) = library_return_name(&call.callee) {
+                return Some((name.to_owned(), NameSource::CallResult));
+            }
             call_result_name(&call.callee)
                 .map(|name| (name, NameSource::CallResult))
                 .unwrap_or_else(|| ("result".to_owned(), NameSource::ResultShape))
         }
         AstExpr::MethodCall(call) => (
-            result_from_verb(&call.method).unwrap_or_else(|| "result".to_owned()),
+            result_from_verb(&call.method)
+                .or_else(|| predicate_result_name(&call.method))
+                .unwrap_or_else(|| "result".to_owned()),
             NameSource::CallResult,
         ),
         AstExpr::SingleValue(inner) => return candidate_from_expr(inner),
@@ -98,6 +108,12 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
             | AstBinaryOpKind::Le
             | AstBinaryOpKind::Gt
             | AstBinaryOpKind::Ge => ("ok".to_owned(), NameSource::BoolShape),
+            // 两个非常量相减通常是差值或耗时；`x - 1` 一类更像步进，继续用 num。
+            AstBinaryOpKind::Sub
+                if !is_numeric_literal(&binary.lhs) && !is_numeric_literal(&binary.rhs) =>
+            {
+                ("delta".to_owned(), NameSource::NumberShape)
+            }
             _ => ("num".to_owned(), NameSource::NumberShape),
         },
         AstExpr::Var(AstNameRef::Global(global)) => {
@@ -108,14 +124,86 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
     Some((name, source))
 }
 
+fn is_numeric_literal(expr: &AstExpr) -> bool {
+    matches!(
+        expr,
+        AstExpr::Integer(_) | AstExpr::Number(_) | AstExpr::Int64(_) | AstExpr::UInt64(_)
+    )
+}
+
 fn call_result_name(callee: &AstExpr) -> Option<String> {
     match callee {
-        AstExpr::FieldAccess(access) => {
-            result_from_verb(&access.field).or_else(|| normalize_identifier(&access.field))
-        }
+        AstExpr::FieldAccess(access) => result_from_verb(&access.field).or_else(|| {
+            normalize_identifier(&access.field).map(|name| lowercase_leading_word(&name))
+        }),
         AstExpr::Var(AstNameRef::Global(global)) => result_from_verb(&global.text),
         _ => None,
     }
+}
+
+/// `setmetatable({}, Class)` 构造的是 `Class` 的实例：类名末段比通用 `result` 更能说明这是什么。
+fn setmetatable_instance_name(call: &AstCallExpr) -> Option<String> {
+    let AstExpr::Var(AstNameRef::Global(callee)) = &call.callee else {
+        return None;
+    };
+    if callee.text != "setmetatable" {
+        return None;
+    }
+    let [AstExpr::TableConstructor(table), class] = call.args.as_slice() else {
+        return None;
+    };
+    if !table.fields.is_empty() {
+        return None;
+    }
+    let leaf = match class {
+        AstExpr::Var(AstNameRef::Global(global)) => global.text.rsplit('.').next()?,
+        AstExpr::FieldAccess(access) => access.field.as_str(),
+        _ => return None,
+    };
+    Some(lowercase_leading_word(&normalize_identifier(leaf)?))
+}
+
+/// 标准库函数返回值的角色名。这里的字段名是函数名（`min`、`getinfo`），
+/// 直接拿来当变量名没有意义，按返回值角色命名。
+fn library_return_name(callee: &AstExpr) -> Option<&'static str> {
+    let (root, member) = match callee {
+        AstExpr::Var(AstNameRef::Global(global)) => (global.text.as_str(), ""),
+        AstExpr::FieldAccess(access) => match &access.base {
+            AstExpr::Var(AstNameRef::Global(global)) => {
+                (global.text.as_str(), access.field.as_str())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match (root, member) {
+        ("math", "min" | "max" | "floor" | "ceil" | "abs" | "fmod" | "random" | "sqrt") => {
+            Some("num")
+        }
+        ("string", "sub" | "format" | "gsub" | "rep" | "lower" | "upper" | "len") => Some("str"),
+        ("table", "concat") => Some("str"),
+        ("debug", "getinfo") => Some("info"),
+        ("debug", "traceback") => Some("str"),
+        ("os", "time" | "clock") => Some("time"),
+        ("os", "date") => Some("str"),
+        ("os", "difftime") => Some("delta"),
+        ("io", "open") => Some("file"),
+        ("tonumber", "") => Some("num"),
+        ("tostring", "") => Some("str"),
+        _ => None,
+    }
+}
+
+/// `IsOpen` / `HasBuff` / `CanTake` 这类谓词方法的返回值是布尔判断，用谓词本身命名。
+fn predicate_result_name(name: &str) -> Option<String> {
+    let tail = name
+        .strip_prefix("Is")
+        .or_else(|| name.strip_prefix("Has"))
+        .or_else(|| name.strip_prefix("Can"))?;
+    if !tail.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(lowercase_leading_word(name))
 }
 
 // 只裁掉明确的词边界（lowercase / PascalCase / SCREAMING_SNAKE_CASE）；
@@ -229,7 +317,102 @@ fn singularize(field: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::result_from_verb;
+    use super::{
+        library_return_name, predicate_result_name, result_from_verb, setmetatable_instance_name,
+    };
+    use crate::ast::{
+        AstCallExpr, AstExpr, AstFieldAccess, AstGlobalName, AstNameRef, AstTableConstructor,
+    };
+
+    fn global(name: &str) -> AstExpr {
+        AstExpr::Var(AstNameRef::Global(AstGlobalName {
+            text: name.to_owned(),
+        }))
+    }
+
+    fn field_call(base: &str, field: &str) -> AstExpr {
+        AstExpr::FieldAccess(Box::new(AstFieldAccess {
+            base: global(base),
+            field: field.to_owned(),
+        }))
+    }
+
+    #[test]
+    fn names_predicates_after_the_predicate() {
+        for (input, expected) in [
+            ("IsOpen", Some("isOpen")),
+            ("IsRewardTaken", Some("isRewardTaken")),
+            ("HasBuff", Some("hasBuff")),
+            ("CanTake", Some("canTake")),
+        ] {
+            assert_eq!(
+                predicate_result_name(input).as_deref(),
+                expected,
+                "input={input:?}"
+            );
+        }
+        for input in ["Island", "Issue", "getX", "Is", "Has_", "Can"] {
+            assert_eq!(predicate_result_name(input), None, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn names_known_library_results_by_role() {
+        for (root, member, expected) in [
+            ("math", "min", Some("num")),
+            ("string", "format", Some("str")),
+            ("table", "concat", Some("str")),
+            ("debug", "getinfo", Some("info")),
+            ("os", "time", Some("time")),
+        ] {
+            let callee = field_call(root, member);
+            assert_eq!(
+                library_return_name(&callee),
+                expected,
+                "callee={root}.{member}"
+            );
+        }
+        assert_eq!(library_return_name(&global("tonumber")), Some("num"));
+        assert_eq!(library_return_name(&global("tostring")), Some("str"));
+        // 用户自建的同名表不应套用标准库角色。
+        assert_eq!(library_return_name(&field_call("MyLib", "min")), None);
+    }
+
+    #[test]
+    fn names_setmetatable_instances_after_the_class() {
+        let empty = AstTableConstructor {
+            fields: Vec::new(),
+            is_puc_batched: false,
+        };
+        let call = AstCallExpr {
+            callee: global("setmetatable"),
+            args: vec![
+                AstExpr::TableConstructor(Box::new(empty)),
+                global("AccumPayPopupHelper"),
+            ],
+        };
+        assert_eq!(
+            setmetatable_instance_name(&call).as_deref(),
+            Some("accumPayPopupHelper")
+        );
+
+        let not_empty = AstCallExpr {
+            callee: global("setmetatable"),
+            args: vec![
+                AstExpr::TableConstructor(Box::new(AstTableConstructor {
+                    fields: vec![crate::ast::AstTableField::Record(
+                        crate::ast::AstRecordField {
+                            key: crate::ast::AstTableKey::Name("x".to_owned()),
+                            value: global("y"),
+                        },
+                    )],
+                    is_puc_batched: false,
+                })),
+                global("WeakTable"),
+            ],
+        };
+        assert_eq!(setmetatable_instance_name(&not_empty), None);
+    }
 
     #[test]
     fn extracts_noun_from_camel_pascal_and_screaming_snake_verbs() {
