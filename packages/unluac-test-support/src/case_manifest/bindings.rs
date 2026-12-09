@@ -18,6 +18,20 @@ pub(super) const CASES: &[LuaCaseDefinition] = &[
         ],
     ),
     LuaCaseDefinition::new(
+        "tests/case_bindings/naming_07_predicates_constructors_and_stdlib_returns.lua",
+        &["naming", "heuristic", "stdlib", "predicate", "constructor"],
+        "谓词调用、接收者构造器、setmetatable 实例、标准库返回角色及 ipairs 索引命名与反例边界。",
+        &[
+            LuaCaseConfiguration::new(ALL_DIALECTS).with_variants(ALL_NAMING_VARIANTS),
+            LuaCaseConfiguration::new(ALL_DIALECTS)
+                .with_variants(ALL_NAMING_VARIANTS)
+                .with_options(LuaCaseOptions {
+                    retain_debug: true,
+                    ..LuaCaseOptions::DEFAULT
+                }),
+        ],
+    ),
+    LuaCaseDefinition::new(
         "tests/case_bindings/naming_06_heuristic_self_and_if_or.lua",
         &["naming", "heuristic", "method-decl", "if-or", "recompile"],
         "启发式 self 方法还原严守外层遮蔽与 debug 参数名边界，同时多层共享分支的嵌套 if-not 单调展平。",

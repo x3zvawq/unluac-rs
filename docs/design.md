@@ -21,7 +21,6 @@ bytes ──→ 1. Parser ──→ 2. Transformer ──→ 3. Analysis ──�
 
 补充专项文档：
 - 命令行排错速查：[debug.md](./debug.md)
-- 表格对齐布局说明：[table-alignment.md](./table-alignment.md)
 
 ## 设计原则
 

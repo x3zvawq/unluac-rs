@@ -93,7 +93,7 @@ unluac-cli -s example.lua -D lua5.4
 | `--comment` | `minimal` | 注释详细度：`minimal`（精简文件头与源码行号）、`full`（含每函数 proto 统计）、`none`（关闭） |
 | `-e, --encoding` | `auto` | 字符串常量解码编码（`utf-8`、`gbk`、`big5`、`shift_jis`、`euc-kr` 等） |
 | `--readable-strings` | `true` | 将已解码字符串直接输出为可读 UTF-8（关闭则保留原始字节转义） |
-| `--table-style` | `balanced` | 表排版风格：`compact`、`balanced`、`aligned`、`expanded`（详见[对齐表说明](./docs/table-alignment.md)） |
+| `--table-style` | `balanced` | 表排版风格：`compact`、`balanced`、`aligned`、`expanded` |
 | `-g, --generate-mode` | `permissive` | `permissive` 遇单函数失败时保留诊断注释并继续；`strict` 要求全部合法否则报错退出 |
 | `--format` | `text` | 输出格式：`text` 或 `json`（支持单文件、`--list-protos` 和批量汇总） |
 | `-j, --jobs` | CPU 核数 | 目录批量模式下的并发线程数 |
@@ -158,7 +158,7 @@ console.log(meta.dialect, meta.kind, meta.protoCount, meta.failedProtos);
 ## 输出特性简介
 
 - **命名策略（`-n`）**：只要字节码保留了合法 debug 符号，所有模式都会优先使用原变量名（除非传入 `--ignore-debug`）。无 debug 信息时，默认 `heuristic` 会结合表达式、字段访问、标准库参数和 `self` 接收者推断易读名称；`simple` 使用简短通用名（`a`、`b`、`value` 与循环变量 `i`/`k`/`v`）；`debug-like` 使用确定性编号名（`p1_0`、`r1_0`）方便对照字节码。提示：Rust 核心库 `unluac` 默认使用 `GenerateMode::Strict`，CLI / WASM / JS 默认使用 `Permissive`。设计细节见 [Naming 与 Generate](./docs/design/6.naming-and-generate.md)。
-- **表格对齐（`--table-style aligned`）**：自动把同类字面量数组排成整齐列网格、把记录表的 `=` 纵向对齐，阅读游戏配置表非常舒服。完整示例见[表格对齐说明](./docs/table-alignment.md)。
+- **表格对齐（`--table-style aligned`）**：自动把同类字面量数组排成整齐列网格、把记录表的 `=` 纵向对齐，阅读游戏配置表非常舒服（微调参数 `--table-align-*` 与 `--table-drop-index-keys` 见 `unluac-cli --help`）。
 - **可读字符串**：默认输出可读 UTF-8 文本（`--readable-strings true`）。已知源脚本使用 GBK/Big5/Shift_JIS 时请直接用 `-e` 指定，避免 `auto` 对极短字符串误判；若需要严格保留原始字节协议，请传 `--readable-strings false`。
 
 ---

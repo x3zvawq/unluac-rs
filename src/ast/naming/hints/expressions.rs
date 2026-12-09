@@ -1,20 +1,21 @@
 //! 从最终表达式提取形状和调用候选名；这些只是阅读提示，不作为类型或改写证明。
 
+use super::stdlib::{self, LibraryWrites, StdlibReturnMatch};
 use crate::ast::naming::{NameSource, support::normalize_identifier};
-use crate::ast::{
-    AstBinaryOpKind, AstCallExpr, AstExpr, AstLValue, AstNameRef, AstTableField, AstUnaryOpKind,
-};
+use crate::ast::{AstBinaryOpKind, AstExpr, AstLValue, AstNameRef, AstTableField, AstUnaryOpKind};
 
-/// 仅真正开放的尾调用/vararg 可以为后续多个 binding 提供初始化提示。
-pub(super) fn initializer_for_slot(values: &[AstExpr], index: usize) -> Option<&AstExpr> {
-    values.get(index).or_else(|| {
-        values.last().filter(|expr| {
-            matches!(
-                expr,
-                AstExpr::Call(_) | AstExpr::MethodCall(_) | AstExpr::VarArg
-            )
-        })
-    })
+/// 仅真正开放的尾调用/vararg 可以为后续多个 binding 提供初始化提示，并返回目标槽在尾表达式中的 0-based 偏移。
+pub(super) fn initializer_with_slot(values: &[AstExpr], index: usize) -> Option<(&AstExpr, usize)> {
+    if let Some(expr) = values.get(index) {
+        return Some((expr, 0));
+    }
+    let last_index = values.len().checked_sub(1)?;
+    let last = &values[last_index];
+    matches!(
+        last,
+        AstExpr::Call(_) | AstExpr::MethodCall(_) | AstExpr::VarArg
+    )
+    .then_some((last, index - last_index))
 }
 
 pub(super) fn field_name(target: &AstLValue) -> Option<&str> {
@@ -28,7 +29,11 @@ pub(super) fn field_name(target: &AstLValue) -> Option<&str> {
     }
 }
 
-pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)> {
+pub(super) fn candidate_from_expr(
+    expr: &AstExpr,
+    result_slot: usize,
+    writes: &LibraryWrites,
+) -> Option<(String, NameSource)> {
     let (name, source) = match expr {
         AstExpr::Boolean(_) => ("ok".to_owned(), NameSource::BoolShape),
         AstExpr::LogicalAnd(_) | AstExpr::LogicalOr(_) => {
@@ -38,7 +43,7 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
                 .then(|| ("ok".to_owned(), NameSource::BoolShape));
         }
         AstExpr::FieldAccess(access) => {
-            (lowercase_leading_word(&normalize_identifier(&access.field)?), NameSource::FieldName)
+            (normalize_identifier(&access.field)?, NameSource::FieldName)
         }
         AstExpr::IndexAccess(access) => {
             let name = if let AstExpr::String(key) = &access.index {
@@ -64,7 +69,8 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
         ),
         AstExpr::FunctionExpr(_) => ("fn".to_owned(), NameSource::FunctionShape),
         AstExpr::Call(call) => {
-            if matches!(&call.callee, AstExpr::Var(AstNameRef::Global(global)) if global.text == "require")
+            if result_slot == 0
+                && matches!(&call.callee, AstExpr::Var(AstNameRef::Global(global)) if global.text == "require")
                 && let [AstExpr::String(path)] = call.args.as_slice()
                 && let Some(path) = path.as_utf8()
                 && let Some(leaf) = path.rsplit(['.', '/', '\\']).find(|part| !part.is_empty())
@@ -72,23 +78,21 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
             {
                 return Some((name, NameSource::ModulePath));
             }
-            if let Some(name) = setmetatable_instance_name(call) {
-                return Some((name, NameSource::CallResult));
-            }
-            if let Some(name) = library_return_name(&call.callee) {
-                return Some((name.to_owned(), NameSource::CallResult));
+            match stdlib::return_hint(call, result_slot, writes) {
+                StdlibReturnMatch::Matched(name, source) => return Some((name, source)),
+                StdlibReturnMatch::MatchedNoSlot => {
+                    return Some(("result".to_owned(), NameSource::ResultShape));
+                }
+                StdlibReturnMatch::NotStdlib => {}
             }
             call_result_name(&call.callee)
                 .map(|name| (name, NameSource::CallResult))
                 .unwrap_or_else(|| ("result".to_owned(), NameSource::ResultShape))
         }
-        AstExpr::MethodCall(call) => (
-            result_from_verb(&call.method)
-                .or_else(|| predicate_result_name(&call.method))
-                .unwrap_or_else(|| "result".to_owned()),
-            NameSource::CallResult,
-        ),
-        AstExpr::SingleValue(inner) => return candidate_from_expr(inner),
+        AstExpr::MethodCall(call) => method_result_name(&call.receiver, &call.method)
+            .map(|name| (name, NameSource::CallResult))
+            .unwrap_or_else(|| ("result".to_owned(), NameSource::ResultShape)),
+        AstExpr::SingleValue(inner) => return candidate_from_expr(inner, result_slot, writes),
         AstExpr::VarArg => ("value".to_owned(), NameSource::ResultShape),
         AstExpr::Integer(_) | AstExpr::Number(_) | AstExpr::Int64(_) | AstExpr::UInt64(_) => {
             ("num".to_owned(), NameSource::NumberShape)
@@ -108,12 +112,6 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
             | AstBinaryOpKind::Le
             | AstBinaryOpKind::Gt
             | AstBinaryOpKind::Ge => ("ok".to_owned(), NameSource::BoolShape),
-            // 两个非常量相减通常是差值或耗时；`x - 1` 一类更像步进，继续用 num。
-            AstBinaryOpKind::Sub
-                if !is_numeric_literal(&binary.lhs) && !is_numeric_literal(&binary.rhs) =>
-            {
-                ("delta".to_owned(), NameSource::NumberShape)
-            }
             _ => ("num".to_owned(), NameSource::NumberShape),
         },
         AstExpr::Var(AstNameRef::Global(global)) => {
@@ -124,86 +122,63 @@ pub(super) fn candidate_from_expr(expr: &AstExpr) -> Option<(String, NameSource)
     Some((name, source))
 }
 
-fn is_numeric_literal(expr: &AstExpr) -> bool {
-    matches!(
-        expr,
-        AstExpr::Integer(_) | AstExpr::Number(_) | AstExpr::Int64(_) | AstExpr::UInt64(_)
-    )
-}
-
 fn call_result_name(callee: &AstExpr) -> Option<String> {
     match callee {
-        AstExpr::FieldAccess(access) => result_from_verb(&access.field).or_else(|| {
-            normalize_identifier(&access.field).map(|name| lowercase_leading_word(&name))
-        }),
-        AstExpr::Var(AstNameRef::Global(global)) => result_from_verb(&global.text),
+        AstExpr::FieldAccess(access) => result_from_verb(&access.field)
+            .or_else(|| predicate_result_name(&access.field))
+            .or_else(|| constructor_receiver_name(&access.base, &access.field))
+            .or_else(|| {
+                normalize_identifier(&access.field).map(|name| lowercase_leading_word(&name))
+            }),
+        AstExpr::Var(AstNameRef::Global(global)) => {
+            result_from_verb(&global.text).or_else(|| predicate_result_name(&global.text))
+        }
         _ => None,
     }
 }
 
-/// `setmetatable({}, Class)` 构造的是 `Class` 的实例：类名末段比通用 `result` 更能说明这是什么。
-fn setmetatable_instance_name(call: &AstCallExpr) -> Option<String> {
-    let AstExpr::Var(AstNameRef::Global(callee)) = &call.callee else {
-        return None;
-    };
-    if callee.text != "setmetatable" {
-        return None;
-    }
-    let [AstExpr::TableConstructor(table), class] = call.args.as_slice() else {
-        return None;
-    };
-    if !table.fields.is_empty() {
+fn method_result_name(receiver: &AstExpr, method: &str) -> Option<String> {
+    result_from_verb(method)
+        .or_else(|| predicate_result_name(method))
+        .or_else(|| constructor_receiver_name(receiver, method))
+}
+
+/// `Player.new()` / `Vector3.New()` / `UI.Dialog:Create()` 一类构造器调用以接收者类名命名，
+/// 避免把返回值直接叫成 `new` 或 `result`。
+fn constructor_receiver_name(receiver: &AstExpr, method: &str) -> Option<String> {
+    if !matches!(method, "new" | "New" | "NEW" | "create" | "Create" | "CREATE") {
         return None;
     }
-    let leaf = match class {
-        AstExpr::Var(AstNameRef::Global(global)) => global.text.rsplit('.').next()?,
+    let leaf = match receiver {
+        AstExpr::Var(AstNameRef::Global(global)) => global.text.as_str(),
         AstExpr::FieldAccess(access) => access.field.as_str(),
         _ => return None,
     };
-    Some(lowercase_leading_word(&normalize_identifier(leaf)?))
-}
-
-/// 标准库函数返回值的角色名。这里的字段名是函数名（`min`、`getinfo`），
-/// 直接拿来当变量名没有意义，按返回值角色命名。
-fn library_return_name(callee: &AstExpr) -> Option<&'static str> {
-    let (root, member) = match callee {
-        AstExpr::Var(AstNameRef::Global(global)) => (global.text.as_str(), ""),
-        AstExpr::FieldAccess(access) => match &access.base {
-            AstExpr::Var(AstNameRef::Global(global)) => {
-                (global.text.as_str(), access.field.as_str())
-            }
-            _ => return None,
-        },
-        _ => return None,
-    };
-    match (root, member) {
-        ("math", "min" | "max" | "floor" | "ceil" | "abs" | "fmod" | "random" | "sqrt") => {
-            Some("num")
-        }
-        ("string", "sub" | "format" | "gsub" | "rep" | "lower" | "upper" | "len") => Some("str"),
-        ("table", "concat") => Some("str"),
-        ("debug", "getinfo") => Some("info"),
-        ("debug", "traceback") => Some("str"),
-        ("os", "time" | "clock") => Some("time"),
-        ("os", "date") => Some("str"),
-        ("os", "difftime") => Some("delta"),
-        ("io", "open") => Some("file"),
-        ("tonumber", "") => Some("num"),
-        ("tostring", "") => Some("str"),
-        _ => None,
-    }
-}
-
-/// `IsOpen` / `HasBuff` / `CanTake` 这类谓词方法的返回值是布尔判断，用谓词本身命名。
-fn predicate_result_name(name: &str) -> Option<String> {
-    let tail = name
-        .strip_prefix("Is")
-        .or_else(|| name.strip_prefix("Has"))
-        .or_else(|| name.strip_prefix("Can"))?;
-    if !tail.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if matches!(leaf, "self" | "_G" | "_ENV") {
         return None;
     }
-    Some(lowercase_leading_word(name))
+    let normalized = normalize_identifier(leaf)?;
+    Some(lowercase_leading_word(&normalized))
+}
+
+/// `IsOpen` / `isOpen` / `is_open` / `HasBuff` / `CanTake` / `ShouldRetry` 等谓词调用返回布尔判断，
+/// 保留完整谓词名称；复用与动词前缀一致的词边界判定以避免误伤 `Island` / `Issue`。
+fn predicate_result_name(name: &str) -> Option<String> {
+    for prefix in ["is", "has", "can", "should"] {
+        let Some(rest) = strip_verb_prefix(name, prefix) else {
+            continue;
+        };
+        if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let candidate = if name.as_bytes().get(prefix.len()) == Some(&b'_') {
+            format!("{prefix}_{}", lowercase_leading_word(rest))
+        } else {
+            lowercase_leading_word(name)
+        };
+        return normalize_identifier(&candidate);
+    }
+    None
 }
 
 // 只裁掉明确的词边界（lowercase / PascalCase / SCREAMING_SNAKE_CASE）；
@@ -214,6 +189,7 @@ fn result_from_verb(name: &str) -> Option<String> {
     }
     for prefix in [
         "get", "find", "load", "create", "fetch", "read", "make", "build", "parse", "new",
+        "calc", "compute", "resolve", "lookup", "query", "clone", "copy", "format",
     ] {
         let Some(rest) = strip_verb_prefix(name, prefix) else {
             continue;
@@ -260,7 +236,7 @@ fn strip_verb_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 /// - `Player` → `player`，`Buff` → `buff`
 /// - `ID` / `NPC` / `NPC_INFO` → `id` / `npc` / `npc_info`
 /// - `NPCName` / `HTTPClient` → `npcName` / `httpClient`
-fn lowercase_leading_word(rest: &str) -> String {
+pub(super) fn lowercase_leading_word(rest: &str) -> String {
     if !rest.bytes().any(|b| b.is_ascii_lowercase()) {
         return rest.to_ascii_lowercase();
     }
@@ -317,11 +293,16 @@ fn singularize(field: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stdlib::{self, LibraryWrites, StdlibReturnMatch};
     use super::{
-        library_return_name, predicate_result_name, result_from_verb, setmetatable_instance_name,
+        call_result_name, candidate_from_expr, initializer_with_slot, method_result_name,
+        predicate_result_name, result_from_verb,
     };
+    use crate::LuaString;
+    use crate::ast::naming::NameSource;
     use crate::ast::{
-        AstCallExpr, AstExpr, AstFieldAccess, AstGlobalName, AstNameRef, AstTableConstructor,
+        AstBinaryExpr, AstBinaryOpKind, AstCallExpr, AstExpr, AstFieldAccess, AstGlobalName,
+        AstNameRef, AstRecordField, AstTableConstructor, AstTableField, AstTableKey,
     };
 
     fn global(name: &str) -> AstExpr {
@@ -330,20 +311,34 @@ mod tests {
         }))
     }
 
-    fn field_call(base: &str, field: &str) -> AstExpr {
+    fn field(base: AstExpr, name: &str) -> AstExpr {
         AstExpr::FieldAccess(Box::new(AstFieldAccess {
-            base: global(base),
-            field: field.to_owned(),
+            base,
+            field: name.to_owned(),
         }))
     }
 
+    fn call(callee: AstExpr, args: Vec<AstExpr>) -> AstCallExpr {
+        AstCallExpr { callee, args }
+    }
+
     #[test]
-    fn names_predicates_after_the_predicate() {
+    fn names_predicates_across_case_styles_and_call_forms() {
         for (input, expected) in [
             ("IsOpen", Some("isOpen")),
             ("IsRewardTaken", Some("isRewardTaken")),
+            ("IsUIReady", Some("isUIReady")),
+            ("isOpen", Some("isOpen")),
+            ("is_open", Some("is_open")),
+            ("Is_Open", Some("is_open")),
+            ("IS_OPEN", Some("is_open")),
+            ("IS_NPC_ALIVE", Some("is_npc_alive")),
             ("HasBuff", Some("hasBuff")),
+            ("has_buff", Some("has_buff")),
             ("CanTake", Some("canTake")),
+            ("can_attack", Some("can_attack")),
+            ("ShouldRetry", Some("shouldRetry")),
+            ("should_retry", Some("should_retry")),
         ] {
             assert_eq!(
                 predicate_result_name(input).as_deref(),
@@ -351,67 +346,299 @@ mod tests {
                 "input={input:?}"
             );
         }
-        for input in ["Island", "Issue", "getX", "Is", "Has_", "Can"] {
+        for input in [
+            "Island", "Issue", "getX", "Is", "Has_", "Can", "Should", "Is_1", "is1",
+        ] {
             assert_eq!(predicate_result_name(input), None, "input={input:?}");
         }
+        assert_eq!(
+            call_result_name(&global("IsPlayerAlive")).as_deref(),
+            Some("isPlayerAlive")
+        );
+        assert_eq!(
+            call_result_name(&field(global("Utils"), "has_permission")).as_deref(),
+            Some("has_permission")
+        );
     }
 
     #[test]
-    fn names_known_library_results_by_role() {
-        for (root, member, expected) in [
-            ("math", "min", Some("num")),
-            ("string", "format", Some("str")),
-            ("table", "concat", Some("str")),
-            ("debug", "getinfo", Some("info")),
-            ("os", "time", Some("time")),
+    fn names_receiver_constructors_and_preserves_field_access_case() {
+        let writes = LibraryWrites::default();
+        assert_eq!(
+            call_result_name(&field(global("Player"), "new")).as_deref(),
+            Some("player")
+        );
+        assert_eq!(
+            call_result_name(&field(global("Vector3"), "New")).as_deref(),
+            Some("vector3")
+        );
+        assert_eq!(
+            call_result_name(&field(field(global("UI"), "Dialog"), "create")).as_deref(),
+            Some("dialog")
+        );
+        assert_eq!(
+            method_result_name(&global("Player"), "new").as_deref(),
+            Some("player")
+        );
+        assert_eq!(
+            method_result_name(&field(global("UI"), "Dialog"), "Create").as_deref(),
+            Some("dialog")
+        );
+        // `self:new()` / `_G.new()` 不能把接收者名字变成遮蔽用的局部名。
+        assert_eq!(method_result_name(&global("self"), "new"), None);
+        assert_eq!(
+            call_result_name(&field(global("DOTween"), "Sequence")).as_deref(),
+            Some("sequence")
+        );
+        // 字段读取保持原始大小写，避免把类别名/大写常量别名改写掉。
+        assert_eq!(
+            candidate_from_expr(&field(global("Config"), "MAX_HP"), 0, &writes),
+            Some(("MAX_HP".to_owned(), NameSource::FieldName))
+        );
+        assert_eq!(
+            candidate_from_expr(&field(global("Game"), "UIManager"), 0, &writes),
+            Some(("UIManager".to_owned(), NameSource::FieldName))
+        );
+        // 普通减法保持中性 `num`，不臆测为 `delta`。
+        let sub = AstExpr::Binary(Box::new(AstBinaryExpr {
+            op: AstBinaryOpKind::Sub,
+            lhs: global("total"),
+            rhs: global("cost"),
+        }));
+        assert_eq!(
+            candidate_from_expr(&sub, 0, &writes),
+            Some(("num".to_owned(), NameSource::NumberShape))
+        );
+    }
+
+    #[test]
+    fn names_known_library_results_by_role_slot_and_override_guard() {
+        let writes = LibraryWrites::default();
+        for (callee, slot, expected_name, expected_source) in [
+            (
+                field(global("math"), "floor"),
+                0,
+                "num",
+                NameSource::NumberShape,
+            ),
+            (
+                field(global("string"), "len"),
+                0,
+                "length",
+                NameSource::NumberShape,
+            ),
+            (
+                field(global("string"), "format"),
+                0,
+                "str",
+                NameSource::StringShape,
+            ),
+            (
+                field(global("string"), "gsub"),
+                0,
+                "str",
+                NameSource::StringShape,
+            ),
+            (
+                field(global("string"), "gsub"),
+                1,
+                "count",
+                NameSource::NumberShape,
+            ),
+            (
+                field(global("table"), "concat"),
+                0,
+                "str",
+                NameSource::StringShape,
+            ),
+            (
+                field(global("table"), "create"),
+                0,
+                "tbl",
+                NameSource::TableShape,
+            ),
+            (
+                field(global("debug"), "getinfo"),
+                0,
+                "info",
+                NameSource::LibrarySignature,
+            ),
+            (
+                field(global("os"), "time"),
+                0,
+                "time",
+                NameSource::LibrarySignature,
+            ),
+            (
+                field(global("os"), "difftime"),
+                0,
+                "delta",
+                NameSource::NumberShape,
+            ),
+            (
+                field(global("io"), "open"),
+                0,
+                "file",
+                NameSource::LibrarySignature,
+            ),
+            (
+                field(global("io"), "open"),
+                1,
+                "err",
+                NameSource::LibrarySignature,
+            ),
+            (
+                field(global("coroutine"), "create"),
+                0,
+                "co",
+                NameSource::LibrarySignature,
+            ),
+            (
+                field(global("coroutine"), "resume"),
+                0,
+                "ok",
+                NameSource::LibrarySignature,
+            ),
+            (global("tonumber"), 0, "num", NameSource::NumberShape),
+            (global("tostring"), 0, "str", NameSource::StringShape),
+            (global("getmetatable"), 0, "mt", NameSource::LibrarySignature),
+            (global("next"), 0, "key", NameSource::LibrarySignature),
+            (global("next"), 1, "value", NameSource::LibrarySignature),
         ] {
-            let callee = field_call(root, member);
+            let expr = AstExpr::Call(Box::new(call(callee, Vec::new())));
             assert_eq!(
-                library_return_name(&callee),
-                expected,
-                "callee={root}.{member}"
+                candidate_from_expr(&expr, slot, &writes),
+                Some((expected_name.to_owned(), expected_source)),
+                "slot={slot}"
             );
         }
-        assert_eq!(library_return_name(&global("tonumber")), Some("num"));
-        assert_eq!(library_return_name(&global("tostring")), Some("str"));
-        // 用户自建的同名表不应套用标准库角色。
-        assert_eq!(library_return_name(&field_call("MyLib", "min")), None);
+
+        // `select("#", ...)` 明确计数；普通 `select(2, ...)` 不臆测。
+        let select_count = AstExpr::Call(Box::new(call(
+            global("select"),
+            vec![AstExpr::String(LuaString::from_bytes(b"#".to_vec()))],
+        )));
+        assert_eq!(
+            candidate_from_expr(&select_count, 0, &writes),
+            Some(("count".to_owned(), NameSource::NumberShape))
+        );
+        let select_nth = AstExpr::Call(Box::new(call(global("select"), vec![AstExpr::Integer(2)])));
+        assert_eq!(
+            candidate_from_expr(&select_nth, 0, &writes),
+            Some(("result".to_owned(), NameSource::ResultShape))
+        );
+
+        // 本身已是清晰名词的标准库调用保留原语义名，不降格为通用 `num`/`str`。
+        for (root, member, expected) in [
+            ("math", "min", "min"),
+            ("math", "max", "max"),
+            ("os", "date", "date"),
+            ("debug", "traceback", "traceback"),
+        ] {
+            let expr = AstExpr::Call(Box::new(call(field(global(root), member), Vec::new())));
+            assert_eq!(
+                candidate_from_expr(&expr, 0, &writes),
+                Some((expected.to_owned(), NameSource::CallResult)),
+                "{root}.{member}"
+            );
+        }
+
+        // 超出单返回标准库槽位的接收变量回退 `result`，不再拿函数名当变量名。
+        let format_call = AstExpr::Call(Box::new(call(
+            field(global("string"), "format"),
+            Vec::new(),
+        )));
+        assert_eq!(
+            candidate_from_expr(&format_call, 1, &writes),
+            Some(("result".to_owned(), NameSource::ResultShape))
+        );
+
+        // 模块显式覆写标准库后不再套用标准库返回角色。
+        let overridden = LibraryWrites::with_overridden(&["string", "tonumber"]);
+        assert!(matches!(
+            stdlib::return_hint(
+                &call(field(global("string"), "len"), Vec::new()),
+                0,
+                &overridden
+            ),
+            StdlibReturnMatch::NotStdlib
+        ));
+        assert!(matches!(
+            stdlib::return_hint(&call(global("tonumber"), Vec::new()), 0, &overridden),
+            StdlibReturnMatch::NotStdlib
+        ));
     }
 
     #[test]
-    fn names_setmetatable_instances_after_the_class() {
-        let empty = AstTableConstructor {
-            fields: Vec::new(),
-            is_puc_batched: false,
+    fn names_setmetatable_instances_safely() {
+        let writes = LibraryWrites::default();
+        let empty = || {
+            AstExpr::TableConstructor(Box::new(AstTableConstructor {
+                fields: Vec::new(),
+                is_puc_batched: false,
+            }))
         };
-        let call = AstCallExpr {
-            callee: global("setmetatable"),
-            args: vec![
-                AstExpr::TableConstructor(Box::new(empty)),
-                global("AccumPayPopupHelper"),
-            ],
+        let non_empty = || {
+            AstExpr::TableConstructor(Box::new(AstTableConstructor {
+                fields: vec![AstTableField::Record(AstRecordField {
+                    key: AstTableKey::Name("x".to_owned()),
+                    value: global("y"),
+                })],
+                is_puc_batched: false,
+            }))
         };
+
+        // 1) `setmetatable({}, Class)` 按大写类名命名。
+        let class_call = AstExpr::Call(Box::new(call(
+            global("setmetatable"),
+            vec![empty(), global("AccumPayPopupHelper")],
+        )));
         assert_eq!(
-            setmetatable_instance_name(&call).as_deref(),
-            Some("accumPayPopupHelper")
+            candidate_from_expr(&class_call, 0, &writes),
+            Some(("accumPayPopupHelper".to_owned(), NameSource::CallResult))
         );
 
-        let not_empty = AstCallExpr {
-            callee: global("setmetatable"),
-            args: vec![
-                AstExpr::TableConstructor(Box::new(AstTableConstructor {
-                    fields: vec![crate::ast::AstTableField::Record(
-                        crate::ast::AstRecordField {
-                            key: crate::ast::AstTableKey::Name("x".to_owned()),
-                            value: global("y"),
-                        },
-                    )],
-                    is_puc_batched: false,
-                })),
-                global("WeakTable"),
-            ],
-        };
-        assert_eq!(setmetatable_instance_name(&not_empty), None);
+        // 2) `setmetatable({ x = y }, { __index = Widget })` 识别原型继承类名。
+        let proto_mt = AstExpr::TableConstructor(Box::new(AstTableConstructor {
+            fields: vec![AstTableField::Record(AstRecordField {
+                key: AstTableKey::Name("__index".to_owned()),
+                value: global("Widget"),
+            })],
+            is_puc_batched: false,
+        }));
+        let proto_call = AstExpr::Call(Box::new(call(
+            global("setmetatable"),
+            vec![non_empty(), proto_mt],
+        )));
+        assert_eq!(
+            candidate_from_expr(&proto_call, 0, &writes),
+            Some(("widget".to_owned(), NameSource::CallResult))
+        );
+
+        // 3) 元表样式名（`M.mt` / `WeakMT`）或非空表直传元表回退到 `tbl`，不把实例误叫成元表名。
+        for args in [
+            vec![empty(), field(global("M"), "mt")],
+            vec![empty(), global("WeakMT")],
+            vec![non_empty(), global("WeakTable")],
+        ] {
+            let expr = AstExpr::Call(Box::new(call(global("setmetatable"), args)));
+            assert_eq!(
+                candidate_from_expr(&expr, 0, &writes),
+                Some(("tbl".to_owned(), NameSource::TableShape))
+            );
+        }
+    }
+
+    #[test]
+    fn tracks_trailing_call_slot_offset() {
+        let values = vec![
+            AstExpr::Integer(1),
+            AstExpr::Call(Box::new(call(global("pcall"), Vec::new()))),
+        ];
+        assert_eq!(initializer_with_slot(&values, 0).map(|(_, s)| s), Some(0));
+        assert_eq!(initializer_with_slot(&values, 1).map(|(_, s)| s), Some(0));
+        assert_eq!(initializer_with_slot(&values, 2).map(|(_, s)| s), Some(1));
+        assert_eq!(initializer_with_slot(&values, 3).map(|(_, s)| s), Some(2));
     }
 
     #[test]
@@ -428,6 +655,12 @@ mod tests {
             ("FindFirstChild", Some("firstChild")),
             ("CreateItem", Some("item")),
             ("LoadConfig", Some("config")),
+            ("CalcDamage", Some("damage")),
+            ("compute_hash", Some("hash")),
+            ("resolvePath", Some("path")),
+            ("lookupUser", Some("user")),
+            ("cloneNode", Some("node")),
+            ("formatTime", Some("time")),
             ("GetID", Some("id")),
             ("GetNPC", Some("npc")),
             ("GetNPCName", Some("npcName")),
@@ -455,6 +688,7 @@ mod tests {
             "Builder",
             "Newbie",
             "Readonly",
+            "calculate",
             "GETS",
             "IsPlayer",
             "HasBuff",

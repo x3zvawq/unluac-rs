@@ -93,7 +93,7 @@ unluac-cli -s example.lua -D lua5.4
 | `--comment` | `minimal` | Comment detail: `minimal` (header + source line numbers), `full` (per-proto stats), or `none` |
 | `-e, --encoding` | `auto` | Input string encoding (`utf-8`, `gbk`, `big5`, `shift_jis`, `euc-kr`, etc.) |
 | `--readable-strings` | `true` | Emit decoded strings as UTF-8 text (`false` preserves original raw byte escapes) |
-| `--table-style` | `balanced` | Table layout: `compact`, `balanced`, `aligned`, or `expanded` ([guide](./docs/table-alignment.md)) |
+| `--table-style` | `balanced` | Table layout: `compact`, `balanced`, `aligned`, or `expanded` |
 | `-g, --generate-mode` | `permissive` | `permissive` keeps going on failed protos; `strict` fails fast if any construct cannot be emitted cleanly |
 | `--format` | `text` | `text` or `json` (works for single file, `--list-protos`, and batch summaries) |
 | `-j, --jobs` | CPU count | Parallel worker threads for directory batch mode |
@@ -158,7 +158,7 @@ See [packages/unluac-js/README.md](./packages/unluac-js/README.md) for browser b
 ## Key Output Features
 
 - **Naming (`-n`)**: Original debug variable names are always preferred unless `--ignore-debug` is set. When debug info is stripped, `heuristic` (default) infers readable names from expressions, field accesses, standard library calls, and `self` method receivers; `simple` uses short generic names (`a`, `b`, `value`, loop `i`/`k`/`v`); `debug-like` uses deterministic numbered names (`p1_0`, `r1_0`) for cross-referencing bytecode. Note: the Rust crate `unluac` defaults `GenerateMode` to `Strict` (returning an error on diagnostic fallbacks), while CLI/WASM/JS default to `Permissive`. See [Naming & Generate](./docs/design/6.naming-and-generate.md).
-- **Aligned Tables (`--table-style aligned`)**: Automatically formats homogeneous literal arrays into neat columns and aligns record keys on `=`, ideal for decompiling game config tables. See [Aligned Table Layout](./docs/table-alignment.md).
+- **Aligned Tables (`--table-style aligned`)**: Automatically formats homogeneous literal arrays into neat columns and aligns record keys on `=`, ideal for decompiling game config tables (fine-tune via `--table-align-*` and `--table-drop-index-keys`; see `unluac-cli --help`).
 - **Readable Strings**: Decoded strings default to UTF-8 text (`--readable-strings true`). Always pass `-e <encoding>` (e.g. `-e gbk`) when you know the original encoding, since `auto` can misclassify very short strings. Pass `--readable-strings false` if you need byte-exact escapes for binary protocols.
 
 ---

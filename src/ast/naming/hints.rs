@@ -15,90 +15,96 @@ use super::support::normalize_identifier;
 
 mod expressions;
 mod stdlib;
-use expressions::{candidate_from_expr, field_name, initializer_for_slot};
+use expressions::{candidate_from_expr, field_name, initializer_with_slot};
+use stdlib::LibraryWrites;
 
 /// 收集已通过 Naming 入口校验的最终 AST hints；不再查询 HIR 身份。
 pub(super) fn collect_function_hints(module: &AstModule, hints: &mut [FunctionHints]) {
+    let heuristic = hints[module.entry_function.index()].heuristic;
+    let writes = if heuristic {
+        stdlib::collect_library_writes(module)
+    } else {
+        LibraryWrites::default()
+    };
     collect_block_hints(
         module.entry_function,
         &module.body,
+        &writes,
         hints,
         LoopContext::default(),
     );
-    if hints[module.entry_function.index()].heuristic {
-        stdlib::collect_hints(module, hints);
+    if heuristic {
+        stdlib::collect_hints(module, &writes, hints);
     }
 }
 
 fn collect_block_hints(
     function: ProtoId,
     block: &AstBlock,
+    writes: &LibraryWrites,
     hints: &mut [FunctionHints],
     loop_ctx: LoopContext,
 ) {
     for stmt in &block.stmts {
-        collect_stmt_hints(function, stmt, hints, loop_ctx);
+        collect_stmt_hints(function, stmt, writes, hints, loop_ctx);
     }
 }
 
 fn collect_stmt_hints(
     function: ProtoId,
     stmt: &AstStmt,
+    writes: &LibraryWrites,
     hints: &mut [FunctionHints],
     loop_ctx: LoopContext,
 ) {
     match stmt {
         AstStmt::LocalDecl(local_decl) => {
             for value in &local_decl.values {
-                collect_expr_hints(function, value, hints);
+                collect_expr_hints(function, value, writes, hints);
             }
             for binding in &local_decl.bindings {
                 record_binding_presence(function, binding.id, hints);
             }
             for (index, binding) in local_decl.bindings.iter().enumerate() {
-                if let Some(value) = initializer_for_slot(&local_decl.values, index) {
-                    if let Some(pcall_hint) = pcall_result_hint(value, index) {
-                        register_binding_hint(
-                            function,
-                            binding.id,
-                            pcall_hint.to_owned(),
-                            NameSource::LibrarySignature,
-                            hints,
-                        );
-                    } else {
-                        register_binding_expr_hint(function, binding.id, value, hints);
-                    }
+                if let Some((value, result_slot)) =
+                    initializer_with_slot(&local_decl.values, index)
+                {
+                    register_binding_expr_hint(
+                        function,
+                        binding.id,
+                        value,
+                        result_slot,
+                        writes,
+                        hints,
+                    );
                 }
             }
         }
         AstStmt::GlobalDecl(global_decl) => {
             for value in &global_decl.values {
-                collect_expr_hints(function, value, hints);
+                collect_expr_hints(function, value, writes, hints);
             }
         }
         AstStmt::Assign(assign) => {
             for target in &assign.targets {
-                collect_lvalue_hints(function, target, hints);
+                collect_lvalue_hints(function, target, writes, hints);
             }
             for value in &assign.values {
-                collect_expr_hints(function, value, hints);
+                collect_expr_hints(function, value, writes, hints);
             }
             for (index, target) in assign.targets.iter().enumerate() {
-                if let Some(value) = initializer_for_slot(&assign.values, index) {
+                if let Some((value, result_slot)) = initializer_with_slot(&assign.values, index) {
                     if let AstLValue::Name(name) = target
                         && let Some(binding) = final_binding_from_name_ref(name)
                     {
-                        if let Some(pcall_hint) = pcall_result_hint(value, index) {
-                            register_binding_hint(
-                                function,
-                                binding,
-                                pcall_hint.to_owned(),
-                                NameSource::LibrarySignature,
-                                hints,
-                            );
-                        } else {
-                            register_binding_expr_hint(function, binding, value, hints);
-                        }
+                        register_binding_expr_hint(
+                            function,
+                            binding,
+                            value,
+                            result_slot,
+                            writes,
+                            hints,
+                        );
                     }
                     // 开放多返回尾包的每个位置没有独立 AST operand，不能把同一
                     // callee 误当作这些字段的源码变量。
@@ -108,26 +114,28 @@ fn collect_stmt_hints(
                 }
             }
         }
-        AstStmt::CallStmt(call_stmt) => collect_call_hints(function, &call_stmt.call, hints),
+        AstStmt::CallStmt(call_stmt) => {
+            collect_call_hints(function, &call_stmt.call, writes, hints);
+        }
         AstStmt::Return(ret) => {
             for value in &ret.values {
-                collect_expr_hints(function, value, hints);
+                collect_expr_hints(function, value, writes, hints);
             }
         }
         AstStmt::If(if_stmt) => {
-            collect_expr_hints(function, &if_stmt.cond, hints);
-            collect_block_hints(function, &if_stmt.then_block, hints, loop_ctx);
+            collect_expr_hints(function, &if_stmt.cond, writes, hints);
+            collect_block_hints(function, &if_stmt.then_block, writes, hints, loop_ctx);
             if let Some(else_block) = &if_stmt.else_block {
-                collect_block_hints(function, else_block, hints, loop_ctx);
+                collect_block_hints(function, else_block, writes, hints, loop_ctx);
             }
         }
         AstStmt::While(while_stmt) => {
-            collect_expr_hints(function, &while_stmt.cond, hints);
-            collect_block_hints(function, &while_stmt.body, hints, loop_ctx);
+            collect_expr_hints(function, &while_stmt.cond, writes, hints);
+            collect_block_hints(function, &while_stmt.body, writes, hints, loop_ctx);
         }
         AstStmt::Repeat(repeat_stmt) => {
-            collect_block_hints(function, &repeat_stmt.body, hints, loop_ctx);
-            collect_expr_hints(function, &repeat_stmt.cond, hints);
+            collect_block_hints(function, &repeat_stmt.body, writes, hints, loop_ctx);
+            collect_expr_hints(function, &repeat_stmt.cond, writes, hints);
         }
         AstStmt::NumericFor(numeric_for) => {
             let candidate = numeric_loop_name(loop_ctx.numeric_depth).to_owned();
@@ -138,12 +146,13 @@ fn collect_stmt_hints(
                 NameSource::LoopRole,
                 hints,
             );
-            collect_expr_hints(function, &numeric_for.start, hints);
-            collect_expr_hints(function, &numeric_for.limit, hints);
-            collect_expr_hints(function, &numeric_for.step, hints);
+            collect_expr_hints(function, &numeric_for.start, writes, hints);
+            collect_expr_hints(function, &numeric_for.limit, writes, hints);
+            collect_expr_hints(function, &numeric_for.step, writes, hints);
             collect_block_hints(
                 function,
                 &numeric_for.body,
+                writes,
                 hints,
                 LoopContext {
                     numeric_depth: loop_ctx.numeric_depth + 1,
@@ -152,11 +161,14 @@ fn collect_stmt_hints(
         }
         AstStmt::GenericFor(generic_for) => {
             for expr in &generic_for.iterator {
-                collect_expr_hints(function, expr, hints);
+                collect_expr_hints(function, expr, writes, hints);
             }
+            let is_ipairs = hints[function.index()].heuristic
+                && stdlib::is_ipairs_iterator(&generic_for.iterator, writes);
             for (index, binding) in generic_for.bindings.iter().copied().enumerate() {
                 let candidate = match index {
                     0 if generic_for.bindings.len() == 1 => "item",
+                    0 if is_ipairs => "i",
                     0 => "k",
                     1 => "v",
                     _ => "extra",
@@ -169,9 +181,9 @@ fn collect_stmt_hints(
                     hints,
                 );
             }
-            collect_block_hints(function, &generic_for.body, hints, loop_ctx);
+            collect_block_hints(function, &generic_for.body, writes, hints, loop_ctx);
         }
-        AstStmt::DoBlock(block) => collect_block_hints(function, block, hints, loop_ctx),
+        AstStmt::DoBlock(block) => collect_block_hints(function, block, writes, hints, loop_ctx),
         AstStmt::FunctionDecl(function_decl) => {
             if matches!(function_decl.target, AstFunctionName::Method(_, _))
                 && let Some(first_param) = function_decl.func.params.first().copied()
@@ -199,7 +211,7 @@ fn collect_stmt_hints(
                     hints,
                 );
             }
-            collect_function_expr_hints(&function_decl.func, hints);
+            collect_function_expr_hints(&function_decl.func, writes, hints);
         }
         AstStmt::LocalFunctionDecl(local_function_decl) => {
             register_binding_hint(
@@ -209,7 +221,7 @@ fn collect_stmt_hints(
                 NameSource::FunctionShape,
                 hints,
             );
-            collect_function_expr_hints(&local_function_decl.func, hints);
+            collect_function_expr_hints(&local_function_decl.func, writes, hints);
         }
         AstStmt::Break
         | AstStmt::Continue
@@ -219,31 +231,51 @@ fn collect_stmt_hints(
     }
 }
 
-fn collect_function_expr_hints(function: &AstFunctionExpr, hints: &mut [FunctionHints]) {
+fn collect_function_expr_hints(
+    function: &AstFunctionExpr,
+    writes: &LibraryWrites,
+    hints: &mut [FunctionHints],
+) {
     collect_block_hints(
         function.function,
         &function.body,
+        writes,
         hints,
         LoopContext::default(),
     )
 }
 
-fn collect_call_hints(function: ProtoId, call: &AstCallKind, hints: &mut [FunctionHints]) {
+fn collect_call_hints(
+    function: ProtoId,
+    call: &AstCallKind,
+    writes: &LibraryWrites,
+    hints: &mut [FunctionHints],
+) {
     traverse_call_children!(call, iter = iter, borrow = [&], expr(expr) => {
-        collect_expr_hints(function, expr, hints);
+        collect_expr_hints(function, expr, writes, hints);
     });
 }
 
-fn collect_lvalue_hints(function: ProtoId, target: &AstLValue, hints: &mut [FunctionHints]) {
+fn collect_lvalue_hints(
+    function: ProtoId,
+    target: &AstLValue,
+    writes: &LibraryWrites,
+    hints: &mut [FunctionHints],
+) {
     if let AstLValue::Name(AstNameRef::SyntheticLocal(local)) = target {
         record_synthetic_local(function, *local, hints);
     }
     traverse_lvalue_children!(target, borrow = [&], expr(expr) => {
-        collect_expr_hints(function, expr, hints);
+        collect_expr_hints(function, expr, writes, hints);
     });
 }
 
-fn collect_expr_hints(function: ProtoId, expr: &AstExpr, hints: &mut [FunctionHints]) {
+fn collect_expr_hints(
+    function: ProtoId,
+    expr: &AstExpr,
+    writes: &LibraryWrites,
+    hints: &mut [FunctionHints],
+) {
     for node in expr_nodes(expr) {
         match node {
             ExprNode::Expr(AstExpr::TableConstructor(table)) => {
@@ -261,7 +293,7 @@ fn collect_expr_hints(function: ProtoId, expr: &AstExpr, hints: &mut [FunctionHi
             ExprNode::Expr(AstExpr::Var(AstNameRef::SyntheticLocal(local))) => {
                 record_synthetic_local(function, *local, hints);
             }
-            ExprNode::Function(func) => collect_function_expr_hints(func, hints),
+            ExprNode::Function(func) => collect_function_expr_hints(func, writes, hints),
             _ => {}
         }
     }
@@ -271,30 +303,15 @@ fn register_binding_expr_hint(
     function: ProtoId,
     binding: AstBindingRef,
     expr: &AstExpr,
+    result_slot: usize,
+    writes: &LibraryWrites,
     hints: &mut [FunctionHints],
 ) {
     record_binding_presence(function, binding, hints);
-    let Some((candidate, source)) = candidate_from_expr(expr) else {
+    let Some((candidate, source)) = candidate_from_expr(expr, result_slot, writes) else {
         return;
     };
     register_binding_hint(function, binding, candidate, source, hints);
-}
-
-fn pcall_result_hint(expr: &AstExpr, slot_index: usize) -> Option<&'static str> {
-    let AstExpr::Call(call) = expr else {
-        return None;
-    };
-    let AstExpr::Var(AstNameRef::Global(g)) = &call.callee else {
-        return None;
-    };
-    if !matches!(g.text.as_str(), "pcall" | "xpcall") {
-        return None;
-    }
-    match slot_index {
-        0 => Some("ok"),
-        1 => Some("result"),
-        _ => None,
-    }
 }
 
 fn register_usage_hint(
