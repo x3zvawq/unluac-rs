@@ -13,8 +13,11 @@ use crate::ast::{
     AstBlock, AstExpr, AstFeature, AstFunctionDecl, AstFunctionExpr, AstLocalFunctionDecl,
     AstModule, AstStmt, AstTargetDialect, ProtoId, collect_ast_features,
 };
-use crate::decompile::{DecompileContext, DecompileError, DecompileResult, DecompileState};
+use crate::decompile::{
+    DecompileContext, DecompileDialect, DecompileError, DecompileResult, DecompileState,
+};
 use crate::generate::doc::Doc;
+use crate::parser::ChunkHeader;
 use names::NameResolver;
 
 use super::common::{
@@ -56,17 +59,23 @@ enum ExprSide {
     Right,
 }
 
+/// 从 header 得到 `(number_is_f32, number_has_int32)`，含义见 [`Emitter`] 的同名字段。
+fn number_model(header: &ChunkHeader) -> (bool, bool) {
+    header.puc_lua_layout().map_or((false, false), |layout| {
+        (
+            !layout.integral_number && layout.number_size == 4,
+            header.version == DecompileDialect::Lua51 && layout.lua_integer_size.is_some(),
+        )
+    })
+}
+
 /// Generate 对外入口。
 pub(crate) fn generate_chunk(
     state: &mut DecompileState,
     context: &DecompileContext<'_>,
 ) -> Result<(), DecompileError> {
     let options = &context.options.generate;
-    let number_is_f32 = state
-        .require_raw_chunk()?
-        .header
-        .puc_lua_layout()
-        .is_some_and(|layout| !layout.integral_number && layout.number_size == 4);
+    let (number_is_f32, number_has_int32) = number_model(&state.require_raw_chunk()?.header);
     let module = state.require_ast()?;
     let names = state.require_naming()?;
     let metadata = if options.comment.is_enabled() {
@@ -86,6 +95,7 @@ pub(crate) fn generate_chunk(
     let generated = {
         let emitter = Emitter {
             number_is_f32,
+            number_has_int32,
             names: NameResolver::new(names),
             target: context.requested_target,
             metadata: metadata.as_ref(),
@@ -333,12 +343,11 @@ pub fn generate_proto_source(
     else {
         return Ok(None);
     };
-    let number_is_f32 = result
+    let (number_is_f32, number_has_int32) = result
         .state
         .raw_chunk
         .as_ref()
-        .and_then(|c| c.header.puc_lua_layout())
-        .is_some_and(|layout| !layout.integral_number && layout.number_size == 4);
+        .map_or((false, false), |chunk| number_model(&chunk.header));
     let target = AstTargetDialect::new(result.state.dialect);
     let metadata = if options.comment.is_enabled() {
         Some(GenerateCommentMetadata::from_ast(module, encoding))
@@ -347,6 +356,7 @@ pub fn generate_proto_source(
     };
     let emitter = Emitter {
         number_is_f32,
+        number_has_int32,
         names: NameResolver::new(names),
         target,
         metadata: metadata.as_ref(),
@@ -621,6 +631,8 @@ fn format_ast_features(features: &[AstFeature]) -> String {
 struct Emitter<'a> {
     /// 数字模型来自原 chunk 的 header，与可关闭的展示 metadata 无关。
     number_is_f32: bool,
+    /// Lua 5.1 LNUM：int32 范围内不带小数点的字面量会被读成整数，整数与浮点必须写成不同形式。
+    number_has_int32: bool,
     names: NameResolver<'a>,
     target: AstTargetDialect,
     metadata: Option<&'a GenerateCommentMetadata>,
