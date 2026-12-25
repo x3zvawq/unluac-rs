@@ -38,6 +38,17 @@ const LUA_TSTRING: u8 = 4;
 const LNUM_INT32: u8 = 4;
 /// OpenWrt LNUM 补丁新增的整数常量 tag，仅在 LNUM header 下有效。
 const LNUM_TINT: u8 = 9;
+/// TP-Link Archer 固件的 opcode 编号，逐项对应其 GPL 源码 `lopcodes.h` 中 `OpCode` 的声明顺序。
+/// 只有编号不同，操作数布局与语义均与官方 5.1 一致。
+const ARCHER_OPCODES: [Lua51Opcode; 38] = {
+    use Lua51Opcode::*;
+    [
+        GetTable, GetGlobal, SetGlobal, SetUpVal, SetTable, NewTable, Self_, LoadNil, LoadK,
+        LoadBool, GetUpVal, Lt, Le, Eq, Div, Mul, Sub, Add, Mod, Pow, Unm, Not, Len, Concat, Jmp,
+        Test, TestSet, Move, ForLoop, ForPrep, TForLoop, SetList, Close, Closure, Call, Return,
+        TailCall, VarArg,
+    ]
+};
 const VARARG_HASARG: u8 = 1;
 const VARARG_ISVARARG: u8 = 2;
 const VARARG_NEEDSARG: u8 = 4;
@@ -57,7 +68,7 @@ impl Lua51Parser {
         let layout = header
             .puc_lua_layout()
             .expect("lua51 parser must produce a PUC-Lua header layout");
-        let main = self.parse_proto(&mut reader, layout, None, 1)?;
+        let main = self.parse_proto(&mut reader, layout, None, None, 1)?;
 
         Ok(RawChunk {
             header,
@@ -155,6 +166,7 @@ impl Lua51Parser {
         reader: &mut BinaryReader<'_>,
         layout: &PucLuaChunkLayout,
         parent_source: Option<&RawString>,
+        parent_order: Option<OpcodeOrder>,
         depth: usize,
     ) -> Result<RawProto, ParseError> {
         check_proto_depth(depth)?;
@@ -172,13 +184,30 @@ impl Lua51Parser {
         let instruction_count = read_sized_u32(reader, layout, "instruction count")?;
         let words = read_instruction_words(reader, layout, instruction_count, "instruction_size")?;
         let raw_instruction_words = words.len();
-        let instructions = decode_puc_lua_instructions::<Lua51InstructionCodec>(&words)?;
+        // 编号重排只见于 LNUM 固件；官方 header 始终按标准编号解码。
+        let is_lnum = layout.lua_integer_size.is_some();
+        let order = if is_lnum {
+            select_opcode_order(&words)
+        } else {
+            OpcodeOrder::Standard
+        };
+        let instructions = match order {
+            OpcodeOrder::Standard => {
+                decode_puc_lua_instructions::<Lua51InstructionCodec<false>>(&words)?
+            }
+            OpcodeOrder::Archer => {
+                decode_puc_lua_instructions::<Lua51InstructionCodec<true>>(&words)?
+            }
+        };
         drop(words);
-        if layout.lua_integer_size.is_some() {
+        if is_lnum {
             check_lnum_code(&instructions)?;
         }
+        if parent_order.is_some_and(|parent| parent != order) {
+            return Err(ParseError::MixedOpcodeOrder { offset: start });
+        }
         let constants = self.parse_constants(reader, layout)?;
-        let children = self.parse_children(reader, layout, source.as_ref(), depth)?;
+        let children = self.parse_children(reader, layout, source.as_ref(), order, depth)?;
         let debug_info = self.parse_debug_info(reader, layout, raw_instruction_words)?;
 
         Ok(RawProto {
@@ -277,11 +306,12 @@ impl Lua51Parser {
         reader: &mut BinaryReader<'_>,
         layout: &PucLuaChunkLayout,
         parent_source: Option<&RawString>,
+        order: OpcodeOrder,
         depth: usize,
     ) -> Result<Vec<RawProto>, ParseError> {
         let child_count = read_sized_u32(reader, layout, "child proto count")?;
         collect_counted(reader, child_count, 1, |reader| {
-            self.parse_proto(reader, layout, parent_source, depth + 1)
+            self.parse_proto(reader, layout, parent_source, Some(order), depth + 1)
         })
     }
 
@@ -369,6 +399,26 @@ impl Lua51Parser {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum OpcodeOrder {
+    Standard,
+    Archer,
+}
+
+/// 5.1 函数总以 RETURN 结束，它在两种已知编号中取值不同（30 / 35），且对方编号中的同值都不能结束函数，
+/// 因此末个字最多符合其中一种。这里只做选择，是否真的符合由 [`check_lnum_code`] 判断。
+fn select_opcode_order(words: &[RawInstructionWord]) -> OpcodeOrder {
+    let is_archer_return = words.last().is_some_and(|last| {
+        let opcode = decode_instruction_word(last.word).opcode;
+        ARCHER_OPCODES.get(usize::from(opcode)) == Some(&Lua51Opcode::Return)
+    });
+    if is_archer_return {
+        OpcodeOrder::Archer
+    } else {
+        OpcodeOrder::Standard
+    }
+}
+
 /// 官方 `luaG_checkcode` 要求函数以 RETURN 结束，且未使用的 B/C 操作数为 0。
 /// LNUM 固件可能同时重排 opcode，而 header 不会标明；用这两条加载条件拒绝与编号不符的代码，
 /// 避免静默误读。检查解码后的指令而非末个原始字，因为后者可能只是 SETLIST 的数据字。
@@ -406,9 +456,9 @@ fn check_lnum_code(instructions: &[RawInstr]) -> Result<(), ParseError> {
     Ok(())
 }
 
-struct Lua51InstructionCodec;
+struct Lua51InstructionCodec<const ARCHER: bool>;
 
-impl PucLuaInstructionCodec for Lua51InstructionCodec {
+impl<const ARCHER: bool> PucLuaInstructionCodec for Lua51InstructionCodec<ARCHER> {
     type Opcode = Lua51Opcode;
     type Fields = DecodedInstructionFields;
     type ExtraWordPolicy = Lua51ExtraWordPolicy;
@@ -419,7 +469,10 @@ impl PucLuaInstructionCodec for Lua51InstructionCodec {
     }
 
     fn opcode_byte(fields: Self::Fields) -> u8 {
-        fields.opcode
+        match ARCHER_OPCODES.get(usize::from(fields.opcode)) {
+            Some(&opcode) if ARCHER => opcode as u8,
+            _ => fields.opcode,
+        }
     }
 
     fn decode_operands(opcode: Self::Opcode, fields: Self::Fields) -> Self::Operands {

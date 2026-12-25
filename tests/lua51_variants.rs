@@ -4,12 +4,17 @@
 use unluac::decompile::{
     DecompileDialect, DecompileError, DecompileOptions, decompile, generate_proto_source,
 };
-use unluac::parser::{ParseError, ParseMode, ParseOptions, parse_chunk_with_dialect};
+use unluac::parser::{
+    DialectInstrExtra, Lua51Opcode, ParseError, ParseMode, ParseOptions, RawInstrOpcode,
+    parse_chunk_with_dialect,
+};
 
 const STOCK: &[u8] = include_bytes!("lua51_variants/stock.luac");
 const STOCK_STRIPPED: &[u8] = include_bytes!("lua51_variants/stock_stripped.luac");
 const OPENWRT: &[u8] = include_bytes!("lua51_variants/openwrt.luac");
 const OPENWRT_STRIPPED: &[u8] = include_bytes!("lua51_variants/openwrt_stripped.luac");
+const ARCHER: &[u8] = include_bytes!("lua51_variants/tplink_archer.luac");
+const ARCHER_STRIPPED: &[u8] = include_bytes!("lua51_variants/tplink_archer_stripped.luac");
 
 const LNUM_HEADER: &[u8] = b"\x1bLua\x51\x00\x01\x04\x04\x04\x08\x04";
 const HEADER_NUMBER_SIZE: usize = 10;
@@ -228,6 +233,11 @@ fn unknown_opcode_order_is_refused() {
         (&[abc(35, 0, 0, 1), abc(30, 0, 1, 0)], 0, 35),
         (&[abc(35, 0, 2, 0), abc(30, 0, 1, 0)], 0, 35),
         (&[abc(33, 0, 1, 1), abc(30, 0, 1, 0)], 0, 33),
+        // Archer 编号中同样的四种情况。
+        (&[abc(31, 0, 0, 0), 35], 0, 31),
+        (&[abc(35, 0, 1, 1)], 0, 35),
+        (&[abc(32, 0, 2, 0), abc(35, 0, 1, 0)], 0, 32),
+        (&[abc(30, 0, 1, 1), abc(35, 0, 1, 0)], 0, 30),
     ] {
         let error = parse_error(&lnum_chunk(&proto(code, &[], &[])));
         assert!(
@@ -243,4 +253,62 @@ fn unknown_opcode_order_is_refused() {
         parse_error(&lnum_chunk(&empty)),
         ParseError::UnsupportedValue { .. }
     ));
+}
+
+#[test]
+fn archer_chunks_match_stock_output() {
+    assert_ne!(ARCHER, OPENWRT);
+    assert_eq!(source(ARCHER), source(STOCK));
+    assert_eq!(source(ARCHER_STRIPPED), source(STOCK_STRIPPED));
+}
+
+#[test]
+fn archer_setlist_data_word_is_not_renumbered() {
+    // NEWTABLE R0; LOADK R1 K0; SETLIST R0 1 0; 数据字 1（作为 opcode 会被重排）; RETURN R0; RETURN
+    let code = [
+        abc(5, 0, 1, 0),
+        abx(8, 1, 0),
+        abc(31, 0, 1, 0),
+        1,
+        abc(35, 0, 2, 0),
+        abc(35, 0, 1, 0),
+    ];
+    let chunk = lnum_chunk(&proto(&code, &[int(7)], &[]));
+    let raw = parse_chunk_with_dialect(DecompileDialect::Lua51, &chunk, ParseOptions::default())
+        .expect("chunk should parse");
+    let DialectInstrExtra::Lua51(setlist) = raw.main.common.instructions[2].extra else {
+        panic!("expected a Lua 5.1 instruction");
+    };
+    assert_eq!((setlist.word_len, setlist.setlist_extra_arg), (2, Some(1)));
+    assert!(
+        source(&chunk).contains("return { 7 }"),
+        "source:\n{}",
+        source(&chunk)
+    );
+}
+
+#[test]
+fn functions_with_different_opcode_orders_are_refused() {
+    for (parent, child) in [(30, 35), (35, 30)] {
+        let child = proto(&[abc(child, 0, 1, 0)], &[], &[]);
+        let main = proto(&[abc(parent, 0, 1, 0)], &[], &[child]);
+        let error = parse_error(&lnum_chunk(&main));
+        assert!(
+            matches!(error, ParseError::MixedOpcodeOrder { .. }),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn archer_order_is_not_considered_under_a_stock_header() {
+    // 官方 header 下 35 就是 CLOSE，即使出现在末条也按标准编号解码。
+    let mut chunk = lnum_chunk(&proto(&[abc(35, 0, 1, 0)], &[], &[]));
+    chunk[HEADER_NUMBER_KIND] = 0;
+    let raw = parse_chunk_with_dialect(DecompileDialect::Lua51, &chunk, ParseOptions::default())
+        .expect("chunk should parse");
+    assert_eq!(
+        raw.main.common.instructions[0].opcode,
+        RawInstrOpcode::Lua51(Lua51Opcode::Close)
+    );
 }
