@@ -56,6 +56,10 @@ pub enum ParseError {
     },
     #[error("invalid opcode {opcode} at raw pc {pc}")]
     InvalidOpcode { pc: usize, opcode: u8 },
+    #[error("opcode {opcode} at raw pc {pc} does not fit any supported Lua 5.1 opcode order")]
+    UnknownOpcodeOrder { pc: usize, opcode: u8 },
+    #[error("function at offset {offset} uses a different opcode order from its parent")]
+    MixedOpcodeOrder { offset: usize },
     #[error("missing SETLIST extra argument after raw pc {pc}")]
     MissingSetListWord { pc: usize },
     #[error("opcode `{opcode}` at raw pc {pc} must be followed by EXTRAARG")]

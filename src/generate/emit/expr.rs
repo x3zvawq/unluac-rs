@@ -240,14 +240,25 @@ impl<'a> Emitter<'a> {
                 PREC_LITERAL,
                 Assoc::Non,
             ),
+            // 负号在词法之外，LNUM 会把 2147483648 读成浮点；只有算式能写出整数最小值。
+            AstExpr::Integer(value) if self.number_has_int32 && *value == i64::from(i32::MIN) => {
+                (Doc::text("(-2147483647 - 1)"), PREC_LITERAL, Assoc::Non)
+            }
             AstExpr::Integer(value) => {
                 numeric_literal(format_integer(*value, self.options.number_format))
             }
-            AstExpr::Number(value) => numeric_literal(format_number(
-                *value,
-                target_preserves_float_type(self.target.version),
-                self.number_is_f32,
-            )),
+            AstExpr::Number(value) => {
+                let mut rendered = format_number(
+                    *value,
+                    target_preserves_float_type(self.target.version),
+                    self.number_is_f32,
+                );
+                // 按最终文本判断：f32 的最短写法可能与原值不同，从而落入 int32 范围。
+                if self.number_has_int32 && rendered.parse::<i32>().is_ok() {
+                    rendered.push_str(".0");
+                }
+                numeric_literal(rendered)
+            }
             AstExpr::String(value) => (
                 Doc::text(format_string_literal(
                     value,

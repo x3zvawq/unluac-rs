@@ -4,9 +4,9 @@
 
 use crate::ast::pretty::is_default_numeric_for_step_for_target;
 use crate::ast::{
-    AstAssign, AstBlock, AstCallStmt, AstFeature, AstFunctionDecl, AstGenericFor, AstGlobalDecl,
-    AstIf, AstLabel, AstLocalDecl, AstLocalFunctionDecl, AstNumericFor, AstRepeat, AstReturn,
-    AstStmt, AstWhile, ProtoId,
+    AstAssign, AstBlock, AstCallStmt, AstExpr, AstFeature, AstFunctionDecl, AstGenericFor,
+    AstGlobalDecl, AstIf, AstLabel, AstLocalDecl, AstLocalFunctionDecl, AstNumericFor, AstRepeat,
+    AstReturn, AstStmt, AstWhile, ProtoId,
 };
 use crate::generate::doc::Doc;
 
@@ -281,7 +281,12 @@ impl<'a> Emitter<'a> {
             Doc::text(", "),
             limit,
         ];
-        if !is_default_numeric_for_step_for_target(&numeric_for.step, self.target.version) {
+        // LNUM 的默认步长是整数 1，省略 `1.0` 会改变循环变量的数字类型。
+        let is_float_step_under_lnum =
+            self.number_has_int32 && matches!(numeric_for.step, AstExpr::Number(_));
+        if is_float_step_under_lnum
+            || !is_default_numeric_for_step_for_target(&numeric_for.step, self.target.version)
+        {
             header_parts.push(Doc::text(", "));
             header_parts.push(self.emit_expr(
                 &numeric_for.step,

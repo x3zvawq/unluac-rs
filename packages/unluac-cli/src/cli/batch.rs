@@ -248,7 +248,8 @@ fn quick_sniff_may_be_bytecode(path: &Path) -> std::io::Result<bool> {
     if b0 == 0x1b {
         return Ok(head.starts_with(b"\x1bLua") || head.starts_with(b"\x1bLJ"));
     }
-    Ok((3..=7).contains(&b0))
+    // PUC Lua 允许字节码前有一行 `#`；首行长度不定，交给 detect_dialect 做完整判断。
+    Ok(b0 == b'#' || (3..=7).contains(&b0))
 }
 
 fn collect_files_recursive(

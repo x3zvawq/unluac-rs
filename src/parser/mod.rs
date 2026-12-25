@@ -59,6 +59,7 @@ pub(crate) fn parse_input(
 /// PUC-Lua 和 LuaJIT 有稳定 magic；Luau 没有独立签名，只能用版本前缀做轻量判断，
 /// 真正的结构合法性仍交给 Luau parser 负责。
 pub fn detect_dialect(bytes: &[u8]) -> Result<DecompileDialect, ParseError> {
+    let bytes = skip_script_line(bytes);
     if bytes.starts_with(b"\x1bLua") {
         return match bytes.get(4).copied() {
             Some(0x51) => Ok(DecompileDialect::Lua51),
@@ -81,6 +82,21 @@ pub fn detect_dialect(bytes: &[u8]) -> Result<DecompileDialect, ParseError> {
         return Ok(DecompileDialect::Luau);
     }
     Err(ParseError::InvalidSignature { offset: 0 })
+}
+
+/// 官方 `luaL_loadfile`（5.1～5.5）加载预编译文件时同样忽略以 `#` 开头的首行。
+///
+/// 这里比官方更窄，不处理首行前的 BOM 或首行后的其他字节，只在其后紧跟 PUC-Lua signature 时跳过：
+/// LuaJIT 明确拒绝带首行的字节码，文本脚本也应保持原有诊断。
+/// 跳过后的 offset 以 chunk 起点为准。
+fn skip_script_line(bytes: &[u8]) -> &[u8] {
+    if bytes.first() != Some(&b'#') {
+        return bytes;
+    }
+    match bytes.iter().position(|&byte| byte == b'\n') {
+        Some(end) if bytes[end + 1..].starts_with(b"\x1bLua") => &bytes[end + 1..],
+        _ => bytes,
+    }
 }
 
 fn looks_like_luau(bytes: &[u8]) -> bool {
@@ -145,6 +161,7 @@ pub fn parse_chunk_with_dialect(
     bytes: &[u8],
     options: ParseOptions,
 ) -> Result<RawChunk, ParseError> {
+    let bytes = skip_script_line(bytes);
     let dialect = match dialect {
         DecompileDialect::Auto => detect_dialect(bytes)?,
         resolved => resolved,
@@ -224,6 +241,35 @@ mod tests {
                 "expected detect_dialect to reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn script_line_is_skipped_only_before_puc_bytecode() {
+        let decompiled = |bytes: &[u8]| {
+            let result = decompile(bytes, DecompileOptions::default()).expect("decompile");
+            result.state.generated.expect("generated").source
+        };
+        for line in [&b"#\n"[..], b"#!/usr/bin/lua\n", b"# \x1bLua\r\n"] {
+            let script = [line, SAMPLE_LUA51].concat();
+            assert_eq!(detect_dialect(&script).unwrap(), DecompileDialect::Lua51);
+            assert_eq!(decompiled(&script), decompiled(SAMPLE_LUA51));
+        }
+
+        // LuaJIT chunk, text, a second # line and a blank line must keep their diagnostics.
+        for tail in [
+            &b"\x1bLJ\x02"[..],
+            b"print(1)\n",
+            b"#\n\x1bLua\x51",
+            b"\n\x1bLua\x51",
+            b"",
+        ] {
+            let script = [b"#!/usr/bin/lua\n", tail].concat();
+            assert!(matches!(
+                detect_dialect(&script),
+                Err(ParseError::InvalidSignature { offset: 0 })
+            ));
+        }
+        assert!(detect_dialect(b"#\x1bLua\x51").is_err());
     }
 
     #[test]

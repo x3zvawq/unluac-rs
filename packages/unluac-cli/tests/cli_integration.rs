@@ -224,6 +224,12 @@ fn batch_refuses_inplace_skips_nested_out_and_disambiguates_collisions() {
     fs::write(in_dir.join("dup.luac"), SAMPLE_LUA51).unwrap();
     fs::write(in_dir.join("dup.lua"), SAMPLE_LUA51).unwrap();
     fs::write(in_dir.join("readme.txt"), b"not lua bytecode at all").unwrap();
+    fs::write(
+        in_dir.join("script.lua"),
+        [b"#!/usr/bin/lua\n", SAMPLE_LUA51].concat(),
+    )
+    .unwrap();
+    fs::write(in_dir.join("text.lua"), b"#!/usr/bin/lua\nprint(1)\n").unwrap();
 
     // In-place directory overwrite must fail
     let inplace = cli()
@@ -250,5 +256,13 @@ fn batch_refuses_inplace_skips_nested_out_and_disambiguates_collisions() {
     assert!(
         !out_dir.join("readme.lua").exists(),
         "non-bytecode readme.txt should be skipped"
+    );
+    assert!(
+        out_dir.join("script.lua").is_file(),
+        "bytecode after a # line should be decompiled"
+    );
+    assert!(
+        !out_dir.join("text.lua").exists(),
+        "text script with a # line should be skipped"
     );
 }
