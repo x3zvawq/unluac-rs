@@ -13,7 +13,7 @@ use super::super::common::{
     AstAssign, AstBinaryExpr, AstBinaryOpKind, AstCallExpr, AstCallKind, AstCallStmt, AstExpr,
     AstFieldAccess, AstGlobalName, AstIndexAccess, AstLValue, AstLogicalExpr, AstMethodCallExpr,
     AstNameRef, AstRecordField, AstStmt, AstTableConstructor, AstTableField, AstTableKey,
-    AstUnaryExpr, AstUnaryOpKind, UpvalueId,
+    AstUnaryExpr, AstUnaryOpKind, MAX_INLINE_EXPR_DEPTH, UpvalueId,
 };
 use super::super::structure::CondExpr;
 use super::{ProtoLifter, expr_mentions_name, wrap_single_value_if_needed};
@@ -128,12 +128,11 @@ impl<'a> ProtoLifter<'a> {
             LowInstr::GetTable(gt) if gt.kind == GetTableKind::Method
         );
 
-        // 表达式嵌套深度护栏：超过安全深度（64 层）时自动将中间结果落地为局部，
+        // 表达式嵌套深度护栏：超过安全深度时自动将中间结果落地为局部，
         // 避免对抗性超长链（如数千连环 `a()()...` / `a+a+...`）引发 Rust 递归栈溢出或触发 Lua `LUAI_MAXCCALLS` 解析上限！
-        const MAX_PENDING_EXPR_DEPTH: usize = 64;
         let must_materialize = val.is_none_or(|v| {
             self.materialized_values.contains(&v) || self.analysis.ssa.use_count(v) == 0
-        }) || expr_depth_exceeds(&expr, MAX_PENDING_EXPR_DEPTH);
+        }) || expr_depth_exceeds(&expr, MAX_INLINE_EXPR_DEPTH);
 
         // 写寄存器前冲刷同槽冲突
         self.flush_before_reg_write(iref, dst, out);
@@ -547,8 +546,14 @@ impl<'a> ProtoLifter<'a> {
 
     fn lift_short_circuit_rhs(&mut self, rhs: &CondExpr) -> AstExpr {
         let saved_pending = std::mem::take(&mut self.pending);
-        let mut dummy_out = Vec::new();
-        let expr = self.lift_cond_expr(rhs, &mut dummy_out);
+        // 短路右臂没有语句位置：`cond_fold` 只吸收前缀能整体内联的条件块，因此这里不应落下任何语句。
+        let mut dropped = Vec::new();
+        let expr = self.lift_cond_expr(rhs, &mut dropped);
+        debug_assert!(
+            dropped.is_empty() && self.pending.is_empty(),
+            "short-circuit rhs spilled statements: {dropped:?}, pending: {}",
+            self.pending.len()
+        );
         self.pending = saved_pending;
         expr
     }

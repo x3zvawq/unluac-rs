@@ -12,6 +12,7 @@ pub mod polish;
 pub(crate) mod pretty;
 pub mod structure;
 pub(crate) mod traverse;
+mod value_facts;
 mod visit;
 
 pub use crate::decompile::{DecompileDialect, ReadabilityOptions};
