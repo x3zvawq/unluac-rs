@@ -27,6 +27,10 @@ use super::common::{
 };
 use super::error::AstLowerError;
 use super::structure::{CondExpr, Region, StateArm, StateTransition, structure_proto};
+use super::value_facts::{
+    after_instr_pc, debug_local_active_after_instr, debug_local_starts_after_instr,
+    self_update_call_values, ssa_value_slot,
+};
 
 use expr::PendingExpr;
 
@@ -1010,13 +1014,26 @@ impl<'a> ProtoLifter<'a> {
                             && !is_only_numeric_for_bound
                             && !self.is_same_block_self_overwrite_step(instr, block, slot, uses)
                             && ((effective_use_count > 0
-                                && (self.debug_local_active_after_instr(instr, slot.reg)
-                                    || self.debug_local_active_after_instr(
-                                        last_table_init_instr,
-                                        slot.reg,
-                                    )))
-                                || self.debug_local_starts_after_instr(instr, slot.reg)
-                                || self.debug_local_starts_after_instr(
+                                && (debug_local_active_after_instr(
+                                    self.proto,
+                                    self.analysis,
+                                    instr,
+                                    slot.reg,
+                                ) || debug_local_active_after_instr(
+                                    self.proto,
+                                    self.analysis,
+                                    last_table_init_instr,
+                                    slot.reg,
+                                )))
+                                || debug_local_starts_after_instr(
+                                    self.proto,
+                                    self.analysis,
+                                    instr,
+                                    slot.reg,
+                                )
+                                || debug_local_starts_after_instr(
+                                    self.proto,
+                                    self.analysis,
                                     last_table_init_instr,
                                     slot.reg,
                                 ));
@@ -1150,16 +1167,6 @@ impl<'a> ProtoLifter<'a> {
             .any(|(r, _)| *r == slot.reg)
     }
 
-    fn debug_local_active_after_instr(&self, instr: InstrRef, reg: Reg) -> bool {
-        let Some(next_pc) = after_instr_pc(self.proto, self.analysis, instr) else {
-            return false;
-        };
-        self.proto
-            .debug_locals
-            .iter()
-            .any(|l| l.is_source() && l.reg == reg && l.start_pc <= next_pc && next_pc < l.end_pc)
-    }
-
     fn tbc_debug_hint_at(&self, tbc_iref: InstrRef, reg: Reg) -> Option<String> {
         let next_pc = after_instr_pc(self.proto, self.analysis, tbc_iref);
         let cur_pc = self
@@ -1180,38 +1187,6 @@ impl<'a> ProtoLifter<'a> {
             }
         }
         None
-    }
-
-    fn debug_local_starts_after_instr(&self, instr: InstrRef, reg: Reg) -> bool {
-        let Some(next_pc) = after_instr_pc(self.proto, self.analysis, instr) else {
-            return false;
-        };
-        // Luau 编译多变量无初值声明 `local a, b, c` 时会发出多条连续 `LOADNIL`，但把三者的
-        // `debug_local.start_pc` 统一记在最后一条 `LOADNIL` 之后；向前跨过同块连续 `LoadNil`
-        // 统一匹配，防止重编译时每轮逐个剥离产生 1-per-round 收敛漂移！
-        let mut max_next_pc = next_pc;
-        if matches!(self.proto.instrs[instr.index()], LowInstr::LoadNil(_))
-            && let Some(block) = self.analysis.cfg.block_of_instr[instr.index()]
-        {
-            let range = self.analysis.cfg.blocks[block.index()].instrs;
-            let mut cursor = instr.index() + 1;
-            while cursor < range.end()
-                && matches!(self.proto.instrs[cursor], LowInstr::LoadNil(_))
-            {
-                if let Some(pc) = after_instr_pc(self.proto, self.analysis, InstrRef(cursor)) {
-                    max_next_pc = max_next_pc.max(pc);
-                }
-                cursor += 1;
-            }
-        }
-        let is_call = matches!(self.proto.instrs[instr.index()], LowInstr::Call(_));
-        self.proto.debug_locals.iter().any(|l| {
-            l.is_source()
-                && l.reg == reg
-                && l.start_pc >= next_pc
-                && l.start_pc <= max_next_pc
-                && (l.start_pc < l.end_pc || (is_call && l.start_pc == next_pc && l.start_pc == l.end_pc))
-        })
     }
 
     fn plan_shared_reusable_closures(&mut self) {
@@ -1920,7 +1895,12 @@ impl<'a> ProtoLifter<'a> {
                                     || (self.analysis.graph.dominates(*join_block, ub)
                                         && self.analysis.graph.postdominates(ub, *join_block))
                         )
-                        && !self.debug_local_active_after_instr(join_anchor, *dst)
+                        && !debug_local_active_after_instr(
+                            self.proto,
+                            self.analysis,
+                            join_anchor,
+                            *dst,
+                        )
                 });
                 let effect = if expr_may_have_side_effect(&expr) {
                     crate::analysis::EffectClass::MayObserveOrWrite
@@ -3868,46 +3848,6 @@ fn stmt_has_goto_to_any(stmt: &AstStmt, targets: &BTreeSet<AstLabelId>) -> bool 
     }
 }
 
-/// 计算指令 `instr` 执行完毕后下一条字节码的精确 PC。
-///
-/// Lua 5.4 / Lua 5.5 的 `NEWTABLE` 等双字指令后紧跟 `EXTRAARG`（占 2 个 PC），
-/// 若仅取 `max_pc + 1` 会落在 `EXTRAARG` 槽上而错过 `DebugLocal.start_pc`；
-/// 取同块下一条 LIR 指令的首 PC（若更大）即可精准对齐所有方言的 `start_pc`！
-fn after_instr_pc(proto: &LoweredProto, analysis: &ProtoAnalysis, instr: InstrRef) -> Option<u32> {
-    let pc_map = proto.lowering_map.pc_map();
-    let max_pc = pc_map
-        .get(instr.index())
-        .and_then(|pcs| pcs.iter().max().copied())?;
-    let mut next_pc = max_pc.saturating_add(1);
-    if let Some(block) = analysis
-        .cfg
-        .block_of_instr
-        .get(instr.index())
-        .copied()
-        .flatten()
-    {
-        let range = analysis.cfg.blocks[block.index()].instrs;
-        let next_idx = instr.index() + 1;
-        if next_idx < range.start.index() + range.len
-            && let Some(&next_min) = pc_map.get(next_idx).and_then(|pcs| pcs.iter().min())
-            && next_min > next_pc
-        {
-            next_pc = next_min;
-        }
-    }
-    Some(next_pc)
-}
-
-/// 获取 SSA 值对应的物理槽位 `(Reg, epoch)`。
-fn ssa_value_slot(ssa: &crate::analysis::SsaForm, val: ValueId) -> Option<SlotKey> {
-    match ssa.defs.get(val.index())? {
-        SsaDef::Param { reg, .. }
-        | SsaDef::VarArgParam { reg }
-        | SsaDef::Undef { reg } => Some(SlotKey { reg: *reg, epoch: 0 }),
-        SsaDef::Instr { slot, .. } | SsaDef::Phi { slot, .. } => Some(*slot),
-    }
-}
-
 /// 轻量级 SSA Web 拆分（Union-Find over `ValueId`）。
 ///
 /// 合并必须共享同一源码变量的 SSA 值（Phi 连通、pinned/tbc 槽位、循环控制变量、
@@ -4407,77 +4347,11 @@ fn build_ssa_webs(
     // 5b. 单结果自更新调用合并（如 Luau `fn = fn(arg)` / `obj = obj:next(arg)` 经调用帧临时槽写回同寄存器）：
     //     `move r_tmp <- r; call r_tmp(...) -> r_tmp; move r <- r_tmp` 保持 `r` 为同一可变局部，
     //     还原源码自更新语义并避免 Luau `-O2` 将首步误判为不可变局部函数而逐轮展开！
-    for (idx, instr) in proto.instrs.iter().enumerate() {
-        let LowInstr::Move(mv) = instr else {
+    for idx in 0..proto.instrs.len() {
+        let Some((use_val, def_val)) = self_update_call_values(proto, ssa, InstrRef(idx)) else {
             continue;
         };
-        let defs = &ssa.instr_defs[idx];
-        if defs.len() != 1 {
-            continue;
-        }
-        let (dst_reg, def_val) = defs[0];
-        let Some(src_val) = ssa.instr_use_value(InstrRef(idx), mv.src) else {
-            continue;
-        };
-        let SsaDef::Instr {
-            instr: call_iref, ..
-        } = ssa.defs[src_val.index()]
-        else {
-            continue;
-        };
-        let LowInstr::Call(call) = &proto.instrs[call_iref.index()] else {
-            continue;
-        };
-        if ssa.instr_defs[call_iref.index()].len() != 1 {
-            continue;
-        }
-        // 查找该调用的 callee（普通调用）或 receiver（方法调用）是否直接来自同寄存器 `dst_reg`
-        let prior_val = match call.kind {
-            crate::transformer::CallKind::Method => {
-                let recv_reg = Reg(call.callee.index() + 1);
-                ssa.instr_use_value(call_iref, recv_reg).and_then(|rv| {
-                    if let SsaDef::Instr { instr: mi, .. } = ssa.defs[rv.index()] {
-                        match &proto.instrs[mi.index()] {
-                            LowInstr::Move(m2) if m2.src == dst_reg => {
-                                ssa.instr_use_value(mi, dst_reg)
-                            }
-                            LowInstr::GetTable(gt)
-                                if gt.base == crate::transformer::AccessBase::Reg(dst_reg) =>
-                            {
-                                ssa.instr_use_value(mi, dst_reg)
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            }
-            _ => ssa.instr_use_value(call_iref, call.callee).and_then(|cv| {
-                if let SsaDef::Instr { instr: mi, .. } = ssa.defs[cv.index()]
-                    && let LowInstr::Move(m2) = &proto.instrs[mi.index()]
-                    && m2.src == dst_reg
-                {
-                    ssa.instr_use_value(mi, dst_reg)
-                } else {
-                    None
-                }
-            }),
-        };
-        let Some(use_val) = prior_val else {
-            continue;
-        };
-        if matches!(
-            ssa.defs[use_val.index()],
-            SsaDef::Param { .. } | SsaDef::VarArgParam { .. } | SsaDef::Undef { .. }
-        ) {
-            continue;
-        }
-        if ssa_value_slot(ssa, def_val) != ssa_value_slot(ssa, use_val)
-            || for_binding_owners[use_val.index()] != for_binding_owners[def_val.index()]
-            || ssa.tbc_values.contains(&use_val)
-            || ssa.tbc_values.contains(&def_val)
-        {
+        if for_binding_owners[use_val.index()] != for_binding_owners[def_val.index()] {
             continue;
         }
         if let (Some(d1), Some(d2)) = (val_debug_idx[use_val.index()], val_debug_idx[def_val.index()])

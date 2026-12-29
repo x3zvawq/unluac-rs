@@ -11,6 +11,9 @@ use crate::LuaString;
 use crate::decompile::DecompileDialect;
 use crate::parser::{Origin, ProtoLineRange, ProtoSignature};
 
+/// 单个内联表达式允许的最大嵌套深度；更深的中间结果由 Lift 落地为局部。
+pub(super) const MAX_INLINE_EXPR_DEPTH: usize = 64;
+
 // ── 稳定身份 ID ─────────────────────────────────────────────
 
 /// 函数 proto 身份（与 `AstModule::protos` 及 DFS 先序编号一一对应）。

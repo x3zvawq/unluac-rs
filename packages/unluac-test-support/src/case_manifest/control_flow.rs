@@ -13,6 +13,76 @@ const MUTABLE_GENERIC_KEY_DIALECTS: &[LuaCaseDialect] = &[
 
 pub(super) const CASES: &[LuaCaseDefinition] = &[
     LuaCaseDefinition::new(
+        "tests/case_control_flow/branch_41_ordered_condition_prefix.lua",
+        &["short-circuit", "evaluation-order", "side-effect"],
+        "条件块前缀不能按序内联时保留嵌套分支，不丢失调用与写入。",
+        &[
+            LuaCaseConfiguration::new(ALL_DIALECTS).with_options(LuaCaseOptions {
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+            LuaCaseConfiguration::new(ALL_DIALECTS).with_options(LuaCaseOptions {
+                retain_debug: true,
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+        ],
+    ),
+    LuaCaseDefinition::new(
+        "tests/case_control_flow/branch_42_inline_condition_prefix_merge.lua",
+        &["short-circuit", "evaluation-order", "readability"],
+        "条件块前缀能按序内联时仍合并为短路条件。",
+        &[
+            LuaCaseConfiguration::new(ALL_DIALECTS).with_options(LuaCaseOptions {
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+            LuaCaseConfiguration::new(ALL_DIALECTS).with_options(LuaCaseOptions {
+                retain_debug: true,
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+        ],
+    ),
+    LuaCaseDefinition::new(
+        "tests/case_control_flow/branch_43_luajit_method_name_condition_prefix.lua",
+        &["short-circuit", "method-call", "evaluation-order"],
+        "方法名不能用冒号语法还原时，接收者先落地而不并入短路条件。",
+        &[
+            LuaCaseConfiguration::new(&[LuaCaseDialect::Luajit]).with_options(LuaCaseOptions {
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+        ],
+    ),
+    LuaCaseDefinition::new(
+        "tests/case_control_flow/branch_44_stripped_condition_prefix_merge.lua",
+        &["short-circuit", "readability"],
+        "无调试信息时可内联的赋值前缀仍合并为短路条件。",
+        &[
+            LuaCaseConfiguration::new(ALL_DIALECTS).with_options(LuaCaseOptions {
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+        ],
+    ),
+    LuaCaseDefinition::new(
+        "tests/case_control_flow/branch_45_luau_method_condition_prefix.lua",
+        &["short-circuit", "method-call", "readability"],
+        "Luau 接收者与快速调用的指令次序不妨碍合并，也不丢失实参。",
+        &[
+            LuaCaseConfiguration::new(&[LuaCaseDialect::Luau]).with_options(LuaCaseOptions {
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+            LuaCaseConfiguration::new(&[LuaCaseDialect::Luau]).with_options(LuaCaseOptions {
+                retain_debug: true,
+                recompile_rounds: Some(3),
+                ..LuaCaseOptions::DEFAULT
+            }),
+        ],
+    ),
+    LuaCaseDefinition::new(
         "tests/case_control_flow/branch_40_sequential_early_return_merge.lua",
         &["early-return", "if-else", "goto-free"],
         "连续带内部早退的 if 序列通过 exit-pruned 单臂合流线性展开，且块尾早退 else 阶梯自动拍平。",

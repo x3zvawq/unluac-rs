@@ -5,9 +5,19 @@
 
 use std::collections::BTreeSet;
 
+use crate::analysis::ssa::instr_reads_with_open;
 use crate::analysis::{BlockId, Cfg, ProtoAnalysis, UseSite};
-use crate::transformer::{LowInstr, LoweredProto};
+use crate::decompile::DecompileDialect;
+use crate::parser::RawLiteralConst;
+use crate::transformer::{
+    BranchPredicate, BranchSubject, CallInstr, CallKind, GetTableKind, LowInstr, LoweredProto, Reg,
+    ResultPack, ValuePack,
+};
 
+use super::super::common::MAX_INLINE_EXPR_DEPTH;
+use super::super::value_facts::{
+    debug_local_active_after_instr, debug_local_starts_after_instr, self_update_call_values,
+};
 use super::region::CondExpr;
 
 /// 折叠结果：复合条件树 + 最终真假出口 + 已被吸收的后续条件块。
@@ -130,6 +140,202 @@ pub(crate) fn is_pure_condition_continuation(
         }
     }
     true
+}
+
+/// 待消费值与其它求值交换次序时的约束。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    /// 字面量，或未被闭包按引用捕获的外部局部：不受其它求值的副作用影响。
+    Invariant,
+    /// 作为开放末位实参的 `...`：内容不可变，由 Lift 单独摘出。
+    OpenVararg,
+    /// 只读取 upvalue 或被捕获的局部，本身没有副作用。
+    VariableRead,
+    Effect,
+}
+
+/// 条件块内已求值、尚待消费的值。
+struct PendingValue {
+    reg: Reg,
+    /// 表达式嵌套深度的上界。
+    depth: usize,
+    kind: PendingKind,
+}
+
+impl PendingValue {
+    fn is_invariant(&self) -> bool {
+        self.kind == PendingKind::Invariant
+    }
+
+    /// 能否越过随后求值的 `above` 被提前消费。
+    fn can_cross(&self, above: &PendingValue) -> bool {
+        above.is_invariant()
+            || (above.kind == PendingKind::OpenVararg && self.kind != PendingKind::Effect)
+    }
+}
+
+/// 方法调用能否写成 `obj:name()`；否则接收者要读两次，必须先落地为局部。
+///
+/// 本层不区分目标方言，按关键字最多的方言判断。
+fn has_method_syntax(proto: &LoweredProto, call: &CallInstr) -> bool {
+    call.method_name
+        .and_then(|hint| match proto.constants.get(hint.const_ref.index())? {
+            RawLiteralConst::String(name) => std::str::from_utf8(&name.bytes).ok(),
+            _ => None,
+        })
+        .is_some_and(|name| DecompileDialect::Lua55.is_identifier_name(name))
+}
+
+/// 把调用操作数由读取序（callee、实参）调整为 Lift 能直接还原的求值序。
+fn order_call_operands(call: &CallInstr, operands: &mut [usize], stack: &[PendingValue]) {
+    let top = stack.len().wrapping_sub(1);
+    match (call.kind, &mut *operands) {
+        // Luau `NAMECALL` 在实参之后才搬运接收者并查找方法；仅当两侧互不影响时才等价于 `o:m(args)`。
+        (CallKind::Method, [callee, receiver, args @ ..])
+            if *callee == top
+                && *receiver + 1 == top
+                && (args.iter().all(|&pos| {
+                    matches!(
+                        stack[pos].kind,
+                        PendingKind::Invariant | PendingKind::OpenVararg
+                    )
+                }) || (stack[*receiver].is_invariant()
+                    && match (call.args, &*args) {
+                        // 末位开放包由 Lift 最先摘出；余下实参从左到右弹出，只有首个可带副作用。
+                        (ValuePack::Open(_), [_, middle @ .., _]) => {
+                            middle.iter().all(|&pos| stack[pos].is_invariant())
+                        }
+                        _ => true,
+                    })) =>
+        {
+            operands[..2].reverse();
+            operands.rotate_left(2);
+        }
+        // 其余方言先求接收者再查找方法。
+        (CallKind::Method, [callee, receiver, ..]) => std::mem::swap(callee, receiver),
+        // Luau `FASTCALL` 在实参之后才取 callee。
+        (CallKind::FastCall(_), [callee, _, ..]) if *callee == top => operands.rotate_left(1),
+        _ => {}
+    }
+}
+
+/// 判断条件块的前缀能否整体写成一个表达式，从而放进 `and`/`or` 右臂。
+///
+/// 右臂没有语句位置：任何必须落地为语句的值都会丢失，连同它的副作用。`is_pure_condition_continuation`
+/// 只保证每个值在块内用一次，不保证能按原求值顺序内联，例如 `local b = c(); if d(b)` 先求 `c()` 再读 `d`。
+/// 这里按 Lift 的顺序消费栈推演一遍：
+/// 1. 值不写入具名源码局部，不在有值待消费时改写本块从外部读入的寄存器，也不是自更新调用的写回（三者都需要赋值语句）；
+/// 2. 每条指令的操作数恰为栈顶若干项且次序一致（即前缀是一棵按程序序求值的表达式树）；
+///    唯一操作数可越过上方不受副作用影响的值，如 Luau `o:m(1)` 在实参之后才搬运接收者；
+/// 3. 嵌套深度不超过 Lift 的内联上限。
+fn prefix_inlines_in_order(proto: &LoweredProto, analysis: &ProtoAnalysis, block: BlockId) -> bool {
+    let mut stack: Vec<PendingValue> = Vec::new();
+    let mut outer_reads: BTreeSet<Reg> = BTreeSet::new();
+    let mut reads = Vec::new();
+    for iref in analysis.cfg.blocks[block.index()].instrs.iter() {
+        let instr = &proto.instrs[iref.index()];
+        instr_reads_with_open(
+            iref,
+            instr,
+            &analysis.dataflow.open_pack_by_consumer,
+            &mut reads,
+        );
+        let mut operands = Vec::with_capacity(reads.len());
+        for &reg in &reads {
+            match stack.iter().rposition(|v| v.reg == reg) {
+                Some(pos) => operands.push(pos),
+                None => {
+                    outer_reads.insert(reg);
+                }
+            }
+        }
+        match instr {
+            // 捕获需要实体变量；裸表读取没有对应的源码表达式。
+            LowInstr::Closure(_) if !operands.is_empty() => return false,
+            LowInstr::GetTable(gt) if gt.kind == GetTableKind::Raw => return false,
+            // `SELF` 只窥视接收者，真正的消费者是随后的方法调用。
+            LowInstr::GetTable(gt) if gt.kind == GetTableKind::Method => operands.clear(),
+            LowInstr::Call(call) => {
+                if call.kind == CallKind::Method && !has_method_syntax(proto, call) {
+                    return false;
+                }
+                order_call_operands(call, &mut operands, &stack);
+            }
+            LowInstr::Move(_) if self_update_call_values(proto, &analysis.ssa, iref).is_some() => {
+                return false;
+            }
+            // `a > b` 编码为 `b < a`，Lift 会按求值序还原比较方向。
+            LowInstr::Branch(br)
+                if matches!(
+                    br.cond.subject,
+                    BranchSubject::Compare {
+                        predicate: BranchPredicate::Lt | BranchPredicate::Le,
+                        ..
+                    }
+                ) =>
+            {
+                operands.sort_unstable();
+            }
+            _ => {}
+        }
+        if let [pos] = operands[..]
+            && stack[pos + 1..]
+                .iter()
+                .all(|above| stack[pos].can_cross(above))
+        {
+            let value = stack.remove(pos);
+            stack.push(value);
+            operands[0] = stack.len() - 1;
+        }
+        let base = stack.len() - operands.len().min(stack.len());
+        if !operands.iter().copied().eq(base..stack.len()) {
+            return false;
+        }
+        let moves_invariant = matches!(instr, LowInstr::Move(_))
+            && stack[base..].iter().all(PendingValue::is_invariant);
+        let depth = stack.drain(base..).map(|v| v.depth).max().unwrap_or(0)
+            + match instr {
+                LowInstr::Concat(concat) => concat.src.len,
+                // 末位实参可能再包一层单值括号。
+                LowInstr::Call(_) => 2,
+                _ => 1,
+            };
+        let kind = match instr {
+            LowInstr::LoadNil(_)
+            | LowInstr::LoadBool(_)
+            | LowInstr::LoadConst(_)
+            | LowInstr::LoadInteger(_)
+            | LowInstr::LoadNumber(_) => PendingKind::Invariant,
+            LowInstr::VarArg(va) if matches!(va.results, ResultPack::Open(_)) => {
+                PendingKind::OpenVararg
+            }
+            LowInstr::Move(mv) if moves_invariant => {
+                if analysis
+                    .ssa
+                    .ref_captured_slots
+                    .iter()
+                    .any(|s| s.reg == mv.src)
+                {
+                    PendingKind::VariableRead
+                } else {
+                    PendingKind::Invariant
+                }
+            }
+            LowInstr::GetUpvalue(_) => PendingKind::VariableRead,
+            _ => PendingKind::Effect,
+        };
+        for &(reg, _) in &analysis.ssa.instr_defs[iref.index()] {
+            if depth > MAX_INLINE_EXPR_DEPTH
+                || (!stack.is_empty() && outer_reads.contains(&reg))
+                || debug_local_active_after_instr(proto, analysis, iref, reg)
+                || debug_local_starts_after_instr(proto, analysis, iref, reg)
+            {
+                return false;
+            }
+            stack.push(PendingValue { reg, depth, kind });
+        }
+    }
+    stack.is_empty()
 }
 
 /// 从 `header`（必须以 `Branch` 结束）出发，贪心折叠所有合法的短路 `and` / `or` 链。
@@ -296,7 +502,9 @@ fn can_absorb_next(
     if analysis.graph.loop_by_header(block).is_some() {
         return false;
     }
-    if !is_pure_condition_continuation(proto, analysis, block) {
+    if !is_pure_condition_continuation(proto, analysis, block)
+        || !prefix_inlines_in_order(proto, analysis, block)
+    {
         return false;
     }
     // 所有可达前驱都必须来自已吸收的条件子图（或者该块为纯单指令条件允许小节点安全复制）。
